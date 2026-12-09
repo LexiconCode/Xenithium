@@ -135,7 +135,11 @@ void apply_environment(const st::Resolved &r, char **argv) {
   setenv(kSettingsApplied.data(), "1", 1);
   std::fprintf(stderr, "server: starting again with the settings files' environment (%s)\n", changed.c_str());
   std::fflush(stderr);
-  execv("/proc/self/exe", argv);
+  // By the binary's own path, not /proc/self/exe: the process keeps its name (xenithium-serve), which the launcher and
+  // the console find running servers by (local, b70).
+  std::error_code ec;
+  const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
+  execv(ec ? "/proc/self/exe" : self.c_str(), argv);
   std::fprintf(stderr, "server: could not start again (%s); the environment switches stay unset\n", std::strerror(errno));
 }
 
