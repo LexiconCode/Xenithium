@@ -332,6 +332,17 @@ constexpr Setting kEntries[] = {
          "Takes: - nothing on other text. With 1 stream the step's rows and the drafter's depth cap the guesses either way.\n"
          "Note: one stream that does not copy keeps the whole step on the drafter. Needs `XEN_LOOKUP` above 0.\n"
          "Output: the same."},
+    {.key = "XEN_JUMP_FORWARD", .flag = "--jump-forward", .label = "Jump-forward", .group = Group::speculative, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::jump_forward>(), .value_hint = "0|1", .needs = {Capability::draft_scheduling},
+     .brief = "Structured output: where the request's grammar or schema allows only one continuation (a key, a closing bracket, a fixed "
+         "value), the step checks those tokens as its guesses instead of the drafter's, when the drafter guessed otherwise.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  the drafter's guesses only\n"
+         "\n"
+         "Gives: + a little decode speed on structured output (about 7% of a JSON answer's tokens are forced).\n"
+         "Takes: - nothing on other requests.\n"
+         "Output: the same."},
     {.key = "XEN_CONF_ROWS", .flag = "--conf-rows", .label = "Rows by draft confidence", .group = Group::speculative, .kind = Kind::toggle,
      .bind = bind<&serve::Options::conf_rows>(), .value_hint = "0|1", .needs = {Capability::arch_listed},
      .brief = "Several streams that each guess 3 tokens per step (13-16 of 16 slots, 7-8): each step checks all guesses only for the streams whose "

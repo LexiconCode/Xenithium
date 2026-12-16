@@ -192,6 +192,13 @@ class XgConstraint final : public core::TokenConstraint {
 
   int32_t waiting_for() const override { return wait_; }
 
+  void forced(std::vector<int32_t> &out, int max) override {
+    out.clear();
+    if (wait_ >= 0 || failed_ || max <= 0 || m_.IsTerminated()) return;
+    out = m_.FindJumpForwardTokens();  // greedy tokens of the forced text; the last withheld when a longer token could start there
+    if (static_cast<int>(out.size()) > max) out.resize(static_cast<size_t>(max));
+  }
+
   void accept(int32_t token) override {
     if (wait_ >= 0) {
       if (token == wait_) wait_ = -1;

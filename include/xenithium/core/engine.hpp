@@ -38,6 +38,13 @@ class TokenConstraint {
   // The token the constraint waits for before it constrains anything (a thinking chat's </think>), -1 = constraining
   // now. While it waits allowed() is null and the request decodes as an unconstrained one (the engine's fast paths).
   virtual int32_t waiting_for() const { return -1; }
+  // The tokens the grammar forces next (jump-forward), at most max, without changing the state: a continuation no
+  // other output may take before it, split into the longest allowed tokens. Empty = none (or not known). The engine
+  // only proposes them as drafts: a different tokenization of the same text by the model is a rejected draft.
+  virtual void forced(std::vector<int32_t>& out, int max) {
+    (void)max;
+    out.clear();
+  }
 };
 
 // Immutable and shared by every request that uses it (the server caches compiled grammars).
@@ -215,6 +222,8 @@ struct Stats {
   // Lookup drafting (BatchConfig::lookup): speculative steps whose drafts came from the requests' own tokens, and the
   // tokens of those drafts accepted (included in the spec_* counters above).
   uint64_t lookup_steps = 0, lookup_accepted_tokens = 0;
+  // Jump-forward (BatchConfig::jump_forward): steps whose drafts were a grammar's forced tokens, and those accepted.
+  uint64_t jf_steps = 0, jf_accepted_tokens = 0;
   uint64_t prompt_tokens = 0;
   uint64_t generation_tokens = 0;
   uint64_t requests_finished = 0;

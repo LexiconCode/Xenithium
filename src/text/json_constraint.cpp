@@ -1,6 +1,7 @@
 #include "xenithium/text/json_constraint.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstring>
 #include <map>
@@ -776,6 +777,7 @@ class Constraint final : public core::TokenConstraint {
   const uint64_t *allowed() override;
   void accept(int32_t token) override;
   int32_t waiting_for() const override { return wait_; }
+  void forced(std::vector<int32_t> &out, int max) override;
   bool failed() const { return failed_; }
   bool complete() const;
   int computed = 0;
@@ -897,6 +899,73 @@ const uint64_t *Constraint::allowed() {
 }
 
 bool Constraint::complete() const { return wait_ < 0 && !failed_ && s_.can_end(set_); }
+
+namespace {
+
+// The allowed tokens of a mask, unless there are more than `limit` (then false).
+bool few_allowed(const std::vector<uint64_t> &m, size_t limit, std::vector<int32_t> &ids) {
+  ids.clear();
+  for (size_t w = 0; w < m.size(); ++w)
+    for (uint64_t b = m[w]; b; b &= b - 1) {
+      if (ids.size() == limit) return false;
+      ids.push_back(static_cast<int32_t>(w * 64 + static_cast<size_t>(std::countr_zero(b))));
+    }
+  return true;
+}
+
+}  // namespace
+
+void Constraint::forced(std::vector<int32_t> &out, int max) {
+  out.clear();
+  if (wait_ >= 0 || failed_ || max <= 0) return;
+  const auto &V = s_.vocab();
+  constexpr size_t kMaxBytes = 64, kFew = 256;
+  // the forced bytes: while the document cannot end here and every allowed token starts with the same byte
+  std::string F;
+  std::vector<Config> st = set_, next;
+  std::vector<int32_t> ids;
+  while (F.size() < kMaxBytes && !s_.can_end(st)) {
+    bool computed = false;
+    const auto m = s_.mask(st, computed);
+    if (!few_allowed(*m, kFew, ids) || ids.empty()) break;  // a free string, a number, ...: not forced
+    int first = -1;
+    bool one = true;
+    for (int32_t t : ids) {
+      const std::string &b = V.bytes[static_cast<size_t>(t)];
+      if (b.empty()) continue;  // EOS (cannot be allowed here: the document cannot end)
+      const int c = static_cast<unsigned char>(b[0]);
+      if (first < 0) first = c;
+      else if (c != first) one = false;
+    }
+    if (!one || first < 0) break;
+    s_.feed_all(st, static_cast<uint8_t>(first), next);
+    if (next.empty()) break;
+    st.swap(next);
+    F.push_back(static_cast<char>(first));
+  }
+  // the tokens: at each point the longest allowed token that lies inside F
+  std::vector<Config> cur = set_;
+  size_t at = 0;
+  while (at < F.size() && static_cast<int>(out.size()) < max) {
+    bool computed = false;
+    const auto m = s_.mask(cur, computed);
+    if (!few_allowed(*m, kFew, ids)) break;
+    int32_t best = -1;
+    size_t blen = 0;
+    for (int32_t t : ids) {
+      const std::string &b = V.bytes[static_cast<size_t>(t)];
+      if (b.size() > blen && at + b.size() <= F.size() && F.compare(at, b.size(), b) == 0) best = t, blen = b.size();
+    }
+    if (best < 0) break;
+    for (unsigned char c : V.bytes[static_cast<size_t>(best)]) {
+      s_.feed_all(cur, c, next);
+      cur.swap(next);
+    }
+    if (cur.empty()) break;
+    out.push_back(best);
+    at += blen;
+  }
+}
 
 void Constraint::accept(int32_t token) {
   if (wait_ >= 0) {

@@ -193,6 +193,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
   bc.lookup_deep = o.lookup_deep != 0;
+  bc.jump_forward = o.jump_forward != 0;
   bc.conf_rows = o.conf_rows != 0;
   return bc;
 }

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <condition_variable>
@@ -1747,6 +1748,102 @@ void test_masked_cands() {
            "masked cands: constrained steps served from the candidates (" + std::to_string(calls[1]) + " calls; full-row fetches " + std::to_string(full[0]) + " -> " +
                std::to_string(full[1]) + "), depth " + std::to_string(depth));
   }
+}
+
+// A constraint that forces runs of tokens: of every 6 positions, 2-4 allow one token each (a hash of the history),
+// the rest are free. forced() lists the forced run ahead (or one token less with `short_by`, as xgrammar withholds one).
+class ForcingMask final : public core::TokenConstraint {
+ public:
+  explicit ForcingMask(int64_t vocab) : V_(vocab), m_(static_cast<size_t>((vocab + 63) / 64)) {}
+  const uint64_t *allowed() override {
+    const int32_t f = forced_at(n_, h_);
+    if (f < 0) return nullptr;
+    std::fill(m_.begin(), m_.end(), 0);
+    m_[static_cast<size_t>(f >> 6)] |= uint64_t{1} << (f & 63);
+    return m_.data();
+  }
+  void accept(int32_t t) override {
+    h_ = HashMask::util_mix(h_ ^ static_cast<uint64_t>(t + 1));
+    ++n_;
+  }
+  void forced(std::vector<int32_t> &out, int max) override {
+    out.clear();
+    uint64_t h = h_;
+    for (int n = n_; static_cast<int>(out.size()) < max; ++n) {
+      const int32_t f = forced_at(n, h);
+      if (f < 0) break;
+      out.push_back(f);
+      h = HashMask::util_mix(h ^ static_cast<uint64_t>(f + 1));
+    }
+  }
+
+ private:
+  int32_t forced_at(int n, uint64_t h) const {
+    const int p = n % 6;
+    if (p < 2 || p > 4) return -1;
+    return static_cast<int32_t>(1 + HashMask::util_mix(h * 31 + 7) % static_cast<uint64_t>(V_ - 1));  // never 0 (EOS)
+  }
+  int64_t V_;
+  int n_ = 0;
+  uint64_t h_ = 1;
+  std::vector<uint64_t> m_;
+};
+struct ForcingSpec final : core::ConstraintSpec {
+  int64_t V;
+  explicit ForcingSpec(int64_t v) : V(v) {}
+  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<ForcingMask>(V); }
+};
+
+// Jump-forward: forced tokens verified as drafts. Output == plain decoding and == jump-forward off (greedy and
+// sampled, chains and trees, full and candidate rows), and the forced drafts are accepted.
+void test_jump_forward() {
+  const int V = 4096;
+  auto run = [&](int depth, bool tree, int cand_T, bool jf, std::map<uint64_t, std::vector<int32_t>> &out, core::Stats &st, int &errors) {
+    FakeModel fm(4, 4096, 16, V);
+    fm.depth = depth;
+    fm.rows_max = 16;
+    fm.tree = tree;
+    fm.rich = true;
+    fm.cand_T = cand_T;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.adaptive_depth = false;
+    bc.jump_forward = jf;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    for (int i = 0; i < 6; ++i) {
+      core::SamplingParams p;
+      p.temperature = i % 2 ? 0.8f : 0.0f;
+      p.has_seed = true;
+      p.seed = 71 + i;
+      p.max_tokens = 90;
+      p.ignore_eos = true;
+      p.constraint = std::make_shared<ForcingSpec>(V);
+      e.submit(static_cast<uint64_t>(1 + i), prompt_of(80 + i, 10 + i), p);
+    }
+    c.wait(6, 60);
+    st = e.stats();
+    e.stop();
+    out = c.toks;
+    errors = fm.errors;
+  };
+  std::map<uint64_t, std::vector<int32_t>> plain, off, on_chain, on_tree, on_cand;
+  core::Stats s0, s1, s2, s3, s4;
+  int e0 = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0;
+  run(0, false, 0, true, plain, s0, e0);
+  run(3, false, 0, false, off, s1, e1);
+  run(3, false, 0, true, on_chain, s2, e2);
+  run(7, true, 0, true, on_tree, s3, e3);
+  run(3, false, 32, true, on_cand, s4, e4);
+  expect(plain.size() == 6 && plain == off && plain == on_chain && plain == on_tree && plain == on_cand && e0 + e1 + e2 + e3 + e4 == 0,
+         "jump-forward: 6 requests (greedy + sampled) with forced runs == plain decoding, == jump-forward off; chains, trees, candidate rows");
+  expect(s1.jf_steps == 0 && s2.jf_steps > 0 && s2.jf_accepted_tokens > 0 && s3.jf_accepted_tokens > 0 && s4.jf_accepted_tokens > 0,
+         "jump-forward: forced drafts verified and accepted (chain " + std::to_string(s2.jf_accepted_tokens) + " tokens in " + std::to_string(s2.jf_steps) +
+             " steps, tree " + std::to_string(s3.jf_accepted_tokens) + ", candidates " + std::to_string(s4.jf_accepted_tokens) + "; off: " + std::to_string(s1.jf_steps) + ")");
+  expect(s2.spec_accepted_tokens > s1.spec_accepted_tokens,
+         "jump-forward: more accepted drafts than the drafter alone (" + std::to_string(s2.spec_accepted_tokens) + " vs " + std::to_string(s1.spec_accepted_tokens) + ")");
 }
 
 // Constrained requests verify draft trees (each walked row under the mask its path left): == plain decoding, with and
@@ -3543,12 +3640,83 @@ line ::= [a-z]+ "=" [A-Za-z0-9 ]+ "\n")g", "host=example\nport=8080\nmode=fast\n
   }
 }
 
+// Jump-forward on real answers (XEN_TEST_JF_SAMPLES: [{schema, ids}] from a model, XEN_TEST_TOKENIZER its tokenizer):
+// at each step the forced tokens, those equal to what the model wrote accepted plus one model token. Prints the steps
+// against plain decoding, for the native grammar and xgrammar, and the cost of a forced() call. Measurement only.
+void jf_replay() {
+  const char *path = std::getenv("XEN_TEST_JF_SAMPLES"), *tokdir = std::getenv("XEN_TEST_TOKENIZER");
+  if (!path || !tokdir) return;
+  std::string text, err;
+  {
+    std::ifstream f(path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    text = ss.str();
+  }
+  json::Value all;
+  text::Tokenizer tok;
+  if (!json::parse(text, all) || !all.is_array() || !tok.load(tokdir, err)) {
+    std::printf("jf replay: cannot read %s / %s\n", path, tokdir);
+    return;
+  }
+  const int64_t V = tok.vocab_size();
+  const int32_t eos = tok.token_id("<|im_end|>");
+  const auto cv = text::ConstraintVocab::build(tok, V, {eos});
+  const auto xv = text::xgrammar_available() ? text::XgrammarVocab::build(tok, V, {eos}, {}, err) : nullptr;
+  for (int which = 0; which < 2; ++which) {
+    if (which == 1 && !xv) continue;
+    long long toks = 0, steps = 0, jf = 0, calls = 0;
+    double us = 0;
+    std::map<std::string, std::array<long long, 3>> per;
+    for (const auto &smp : all.arr) {
+      const json::Value *sch = smp.get_object("schema");
+      const json::Value *ids = smp.get_array("ids");
+      const std::string *name = smp.get_string("name");
+      if (!sch || !ids) continue;
+      std::shared_ptr<const core::ConstraintSpec> spec;
+      if (which == 0) spec = text::compile_json_constraint(*sch, false, cv, -1, err);
+      else spec = text::compile_xgrammar_constraint(*xv, text::XgrammarKind::json_schema, json::dump(*sch), -1, err);
+      if (!spec) {
+        std::printf("jf replay: compile: %s\n", err.c_str());
+        continue;
+      }
+      std::vector<int32_t> t;
+      for (const auto &x : ids->arr) t.push_back(static_cast<int32_t>(x.num));
+      auto k = spec->start();
+      std::vector<int32_t> F;
+      size_t i = 0;
+      long long st = 0, got = 0;
+      while (i < t.size()) {
+        const auto c0 = std::chrono::steady_clock::now();
+        k->forced(F, 16);
+        us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - c0).count();
+        ++calls;
+        size_t m = 0;
+        while (m < F.size() && i + m < t.size() && F[m] == t[i + m]) ++m;
+        for (size_t q = i; q < std::min(t.size(), i + m + 1); ++q) k->accept(t[q]);
+        i += m + 1;
+        ++st;
+        got += static_cast<long long>(m);
+      }
+      toks += static_cast<long long>(t.size()), steps += st, jf += got;
+      auto &pp = per[name ? *name : "?"];
+      pp[0] += static_cast<long long>(t.size()), pp[1] += st, pp[2] += got;
+    }
+    std::printf("jf replay (%s): %lld tokens in %lld steps with forced drafts only (%.2f tokens/step; %.1f%% of tokens forced); forced(): %.1f us a call\n",
+                which ? "xgrammar" : "native", toks, steps, steps ? double(toks) / double(steps) : 0.0, toks ? 100.0 * double(jf) / double(toks) : 0.0,
+                calls ? us / double(calls) : 0.0);
+    for (const auto &[n, v] : per)
+      std::printf("  %-8s %5lld tokens  %5lld steps  %5.1f%% forced\n", n.c_str(), v[0], v[1], v[0] ? 100.0 * double(v[2]) / double(v[0]) : 0.0);
+  }
+}
+
 void test_constraint(const std::string &tokdir) {
   text::Tokenizer tok;
   std::string err;
   if (!tok.load(tokdir, err)) return;
   constraint_cases(tok, kVocab, tok.token_id("<|im_end|>"), "structured output (byte vocab)", false);
   xgrammar_cases(tok, kVocab, tok.token_id("<|im_end|>"), "structured output (byte vocab)", false);
+  jf_replay();
   // XEN_TEST_TOKENIZER: another real tokenizer directory (only its tokenizer files are read) for xgrammar's cases + timing
   if (const char *xt = std::getenv("XEN_TEST_TOKENIZER"); xt && *xt) {
     text::Tokenizer xtok;
@@ -7423,6 +7591,7 @@ int main() {
   test_cands();
   test_masked_cands();
   test_masked_trees();
+  test_jump_forward();
   test_tree_spec();
   test_early_events();
   test_join_step();

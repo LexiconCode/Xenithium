@@ -457,6 +457,10 @@ struct BatchConfig {
   // to kDepthMax), not only the drafter's depth for this many sequences. A copy is right far more often than a draft,
   // so at 2-4 streams it fills segments the depth table keeps short. Needs `lookup`; lossless like it.
   bool lookup_deep = true;
+  // Jump-forward: a constrained request whose grammar forces its next tokens (TokenConstraint::forced: a key, a
+  // closing bracket, a fixed literal) verifies those as its drafts, instead of the drafter's, when the drafter's first
+  // draft is not the forced one. Lossless: they are drafts, checked like any other.
+  bool jump_forward = true;
   // Rows by the drafts' confidence: with a model that offers it (StepModel::conf_layouts), a step's rows go to the
   // drafts most likely accepted - k requests verify b rows, the rest b2 - among a fixed set of layouts whose step
   // graphs were recorded ahead, the one of the most expected tokens per ms (StepModel::conf_update_ms). A draft's
@@ -560,6 +564,7 @@ class BatchEngine final : public Engine {
     std::deque<std::pair<size_t, std::vector<int32_t>>> lk_pend;
     float lk_yield = 1.f, df_yield = 4.f;
     bool lk_used = false;
+    bool jf_used = false;  // the drafts are the grammar's forced tokens (BatchConfig::jump_forward)
     bool lay_draft = false;  // drafting in pick_layout's last layout (kept unless another leads by kLayStick)
     bool lay_deep = false;  // in pick_deep's deeper class (kept likewise)
     std::vector<float> conf;  // its drafts' probabilities under the drafter (StepModel::draft_probs; empty: unknown)
@@ -578,6 +583,7 @@ class BatchEngine final : public Engine {
 
   void loop();
   bool is_stop(const Req &r, int32_t tok) const;
+  bool jump_forward(Req &r);
   // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues).
   Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev);
   // Logprobs on the model's side (device_logprobs) for the rows of the last step / verify:

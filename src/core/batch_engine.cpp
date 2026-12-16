@@ -335,6 +335,19 @@ std::pair<double, double> BatchEngine::pf_fit() const {
   return {a, b};
 }
 
+// Jump-forward: the request's grammar forces its next tokens and the drafter's first draft is not the first of them ->
+// the forced tokens are the drafts (a chain, at most as many rows as the drafter's drafts: the step's layout holds).
+bool BatchEngine::jump_forward(Req &r) {
+  if (!cfg_.jump_forward || !r.constraint || r.drafts.empty() || r.lk_used) return false;
+  std::vector<int32_t> f;
+  r.constraint->forced(f, static_cast<int>(r.drafts.size()));
+  if (f.empty() || f[0] == r.drafts[0]) return false;
+  r.drafts = std::move(f);
+  r.tree.clear();
+  r.conf.clear();
+  return true;
+}
+
 bool BatchEngine::is_stop(const Req &r, int32_t tok) const {
   const auto &st = r.params.stop_token_ids;
   if (std::find(st.begin(), st.end(), tok) != st.end()) return true;
@@ -869,9 +882,9 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     if (fin[static_cast<size_t>(k)] != Finish::none) continue;  // a stop cuts the row walk short: not an acceptance
     (void)a;
     const int accepted = confirmed(k);
-    if (!active_[dec[static_cast<size_t>(k)]]->lk_used) wide_acc = std::min(accepted, rk - 1);
     Req &r = *active_[dec[static_cast<size_t>(k)]];
-    if (r.lk_used) continue;  // the lookup's drafts: the drafter's acceptance is not observed
+    if (!r.lk_used && !r.jf_used) wide_acc = std::min(accepted, rk - 1);
+    if (r.lk_used || r.jf_used) continue;  // the lookup's or the grammar's drafts: the drafter's acceptance is not observed
     depth_observe(r, rk - 1, std::min(accepted, rk - 1));
     if (cfg_.conf_rows) conf_observe(r, rk - 1, std::min(accepted, rk - 1));
     if (cfg_.lookup > 0) r.df_yield += (static_cast<float>(std::min(accepted, rk - 1) + 1) - r.df_yield) * kLkAlpha;
@@ -966,11 +979,18 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       stats_.lookup_steps++;
       stats_.lookup_accepted_tokens += static_cast<uint64_t>(std::min(accepted, rk - 1));
     }
+    if (rk > 1 && r.jf_used) {
+      const int accepted = confirmed(k);
+      std::lock_guard<std::mutex> lk(stats_mu_);
+      stats_.jf_steps++;
+      stats_.jf_accepted_tokens += static_cast<uint64_t>(std::min(accepted, rk - 1));
+    }
     r.lk_used = lk_step && fin[static_cast<size_t>(k)] == Finish::none;
     if (r.lk_used) r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
     else r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
     r.tree = r.lk_used ? std::vector<int>{} : m_.draft_parents(r.slot);
     r.conf = cfg_.conf_rows && !r.lk_used && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
+    r.jf_used = fin[static_cast<size_t>(k)] == Finish::none && jump_forward(r);
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
       Event &e = evs[static_cast<size_t>(k)];
       e.finish = fin[static_cast<size_t>(k)];
@@ -2517,6 +2537,7 @@ void BatchEngine::loop() {
             r.drafts = m_.first_drafts(r.slot, pk[0].tok, m_.draft_depth(std::max(1, dec_n)), std::max(1, dec_n));
             r.tree = m_.draft_parents(r.slot);
             r.conf = cfg_.conf_rows && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
+            r.jf_used = jump_forward(r);
           }
           r.resumed = false;
           ++gen_add;
