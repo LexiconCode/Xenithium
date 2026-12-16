@@ -27,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -716,37 +717,80 @@ struct Server::Impl final : core::EventSink {
   // the native ones by its source text.
   std::shared_ptr<const core::ConstraintSpec> constraint_xg(text::XgrammarKind kind, const std::string& source, int32_t start_after,
                                                             std::string& err) {
-    std::lock_guard<std::mutex> lk(spec_mu);
-    if (!xvocab && xvocab_err.empty()) {
-      const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
-      xvocab = text::XgrammarVocab::build(tok, v, cfg.eos_ids, parser_markup, xvocab_err);
-      if (!xvocab && xvocab_err.empty()) xvocab_err = "xgrammar could not be set up";
+    std::shared_ptr<const text::XgrammarVocab> xv;
+    {
+      std::lock_guard<std::mutex> lk(spec_mu);
+      if (!xvocab && xvocab_err.empty()) {
+        const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
+        xvocab = text::XgrammarVocab::build(tok, v, cfg.eos_ids, parser_markup, xvocab_err);
+        if (!xvocab && xvocab_err.empty()) xvocab_err = "xgrammar could not be set up";
+      }
+      if (!xvocab) {
+        err = xvocab_err;
+        return nullptr;
+      }
+      xv = xvocab;
     }
-    if (!xvocab) {
-      err = xvocab_err;
-      return nullptr;
-    }
-    std::string key = std::string("x") + text::xgrammar_kind_name(kind) + std::to_string(start_after) + ":" + source;
-    if (const auto it = specs.find(key); it != specs.end()) return it->second;
-    auto spec = text::compile_xgrammar_constraint(*xvocab, kind, source, start_after, err);
-    if (!spec) return nullptr;
-    if (specs.size() >= 64) specs.clear();
-    specs.emplace(std::move(key), spec);
-    return spec;
+    return cached_spec(std::string("x") + text::xgrammar_kind_name(kind) + std::to_string(start_after) + ":" + source,
+                       [&](std::string& e) { return text::compile_xgrammar_constraint(*xv, kind, source, start_after, e); }, err);
   }
 
   std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
-    std::lock_guard<std::mutex> lk(spec_mu);
-    if (!cvocab) {
-      const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
-      cvocab = text::ConstraintVocab::build(tok, v, cfg.eos_ids);
+    std::shared_ptr<const text::ConstraintVocab> cv;
+    {
+      std::lock_guard<std::mutex> lk(spec_mu);
+      if (!cvocab) {
+        const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
+        cvocab = text::ConstraintVocab::build(tok, v, cfg.eos_ids);
+      }
+      cv = cvocab;
     }
-    std::string key = (raw ? "c" : "s") + std::to_string(start_after) + ":" + json::dump(schema);
+    return cached_spec((raw ? "c" : "s") + std::to_string(start_after) + ":" + json::dump(schema),
+                       [&](std::string& e) { return text::compile_json_constraint(schema, raw, cv, start_after, e); }, err);
+  }
+
+  // A compiled grammar by its key: from the cache, or compiled here outside spec_mu (a big grammar takes tens of ms:
+  // the other prepare threads go on); a request for a key already compiling waits for that compile (once per key).
+  struct SpecSlot {
+    std::shared_ptr<const core::ConstraintSpec> spec;
+    std::string err;
+    bool done = false;
+  };
+  std::unordered_map<std::string, std::shared_ptr<SpecSlot>> compiling;  // spec_mu
+  std::condition_variable spec_cv;
+  std::shared_ptr<const core::ConstraintSpec> cached_spec(std::string key, const std::function<std::shared_ptr<const core::ConstraintSpec>(std::string&)>& make,
+                                                          std::string& err) {
+    std::unique_lock<std::mutex> lk(spec_mu);
     if (const auto it = specs.find(key); it != specs.end()) return it->second;
-    auto spec = text::compile_json_constraint(schema, raw, cvocab, start_after, err);
-    if (!spec) return nullptr;
-    if (specs.size() >= 64) specs.clear();
-    specs.emplace(std::move(key), spec);
+    if (const auto it = compiling.find(key); it != compiling.end()) {
+      const auto slot = it->second;
+      spec_cv.wait(lk, [&] { return slot->done; });
+      if (!slot->spec) err = slot->err;
+      return slot->spec;
+    }
+    const auto slot = std::make_shared<SpecSlot>();
+    compiling.emplace(key, slot);
+    lk.unlock();
+    std::string e;
+    std::shared_ptr<const core::ConstraintSpec> spec;
+    try {
+      spec = make(e);
+    } catch (const std::exception& x) {
+      e = x.what();
+    } catch (...) {
+      e = "the grammar could not be compiled";
+    }
+    lk.lock();
+    slot->spec = spec;
+    slot->err = e;
+    slot->done = true;
+    compiling.erase(key);
+    if (spec) {
+      if (specs.size() >= 64) specs.clear();
+      specs.emplace(std::move(key), spec);
+    }
+    spec_cv.notify_all();
+    if (!spec) err = e;
     return spec;
   }
 

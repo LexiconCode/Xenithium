@@ -613,7 +613,9 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     // a constraint still waiting for </think> with none among the drafts constrains none of the rows: the request
     // verifies and draws as an unconstrained one (tree, prepared rows, candidates)
     act[static_cast<size_t>(k)] = constrains(r, t + 1, rr[static_cast<size_t>(k)] - 1);
-    const bool tree = step_trees && rr[static_cast<size_t>(k)] > 1 && !act[static_cast<size_t>(k)] && !r.lk_used &&
+    // a constrained request walks its tree too: the walk takes one path from the root, its constraint accepting each
+    // token before the next row's draw, so every row's mask is the state its path left (as along a chain)
+    const bool tree = step_trees && rr[static_cast<size_t>(k)] > 1 && !r.lk_used &&
                       r.tree.size() >= static_cast<size_t>(rr[static_cast<size_t>(k)]);  // (a prefix of the tree's rows)
     is_tree[static_cast<size_t>(k)] = tree;
     segs.push_back({r.slot, t, rr[static_cast<size_t>(k)], tree ? r.tree.data() : nullptr});
@@ -742,6 +744,9 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     int keep = 0;
     Finish f = Finish::none;
     if (is_tree[k]) {  // from the root, the child whose token is the row's pick (greedy: the device picks)
+      std::vector<int32_t> tfid;  // a constrained row's allowed candidates (this request's thread)
+      std::vector<float> tfval;
+      Sampler::Row trow;
       const int *par = r.tree.data();
       int *path = paths.data() + off[k];
       for (int j = 0;;) {
@@ -749,7 +754,20 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         int32_t tok = dev[row_i];
         if (r.sampler) {  // the sampler's draw at this row (prepared along the row's path)
           const float *srow = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
-          tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], srow, m_.vocab(), -1) : r.sampler->speculate(srow, m_.vocab(), -1);
+          if (prepared[k]) {
+            tok = r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], srow, m_.vocab(), -1);
+          } else if (cn > 0) {  // constrained, on candidates (as the chain below; the root was checked above)
+            const int32_t *ci = cand_ids_.data() + row_i * static_cast<size_t>(cn);
+            const float *cv = cand_vals_.data() + row_i * static_cast<size_t>(cn);
+            const uint64_t *al = r.constraint ? r.constraint->allowed() : nullptr;
+            if (al && !masked_cands(al, m_.vocab(), ci, cv, cn, cand_T_, m_.cand_cards(), r.sampler->greedy_pick() ? 1 : r.params.top_k, tfid, tfval)) break;
+            if (al) r.sampler->prepare_cands(tfid.data(), tfval.data(), static_cast<int>(tfid.size()), trow);
+            else r.sampler->prepare_cands(ci, cv, cn, trow);
+            if (trow.idx.empty() && trow.pick < 0) break;
+            tok = r.sampler->speculate_row(trow, nullptr, m_.vocab(), -1);
+          } else {
+            tok = r.sampler->speculate(srow, m_.vocab(), -1, r.constraint ? r.constraint->allowed() : nullptr);
+          }
         }
         TokenLogprob lp;
         if (r.params.logprobs >= 0) {  // a greedy request's logprobs: the device's, or the host's from the row (as a chain's)

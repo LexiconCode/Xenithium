@@ -1749,6 +1749,52 @@ void test_masked_cands() {
   }
 }
 
+// Constrained requests verify draft trees (each walked row under the mask its path left): == plain decoding, with and
+// without candidate rows, and the trees are verified (not cut to chains).
+void test_masked_trees() {
+  const int V = 4096;
+  auto run = [&](int depth, bool tree, int cand_T, std::map<uint64_t, std::vector<int32_t>> &out, int &tv, int &errors) {
+    FakeModel fm(4, 4096, 16, V);
+    fm.depth = depth;
+    fm.rows_max = 16;
+    fm.tree = tree;
+    fm.rich = true;
+    fm.cand_T = cand_T;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.adaptive_depth = false;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    for (int i = 0; i < 8; ++i) {
+      core::SamplingParams p;
+      p.temperature = i % 2 ? 0.8f : 0.0f;
+      p.top_k = i % 2 ? 20 : 0;
+      p.has_seed = true;
+      p.seed = 51 + i;
+      p.max_tokens = 80;
+      p.ignore_eos = true;
+      // dense masks: the drafter's picks are often allowed, so drafts are accepted and trees walked past the root
+      p.constraint = std::make_shared<HashMaskSpec>(V, i < 4 ? 900 : 600, -1);
+      e.submit(static_cast<uint64_t>(1 + i), prompt_of(60 + i, 12 + i), p);
+    }
+    c.wait(8, 60);
+    e.stop();
+    out = c.toks;
+    tv = fm.tree_verifies, errors = fm.errors;
+  };
+  std::map<uint64_t, std::vector<int32_t>> plain, tree_full, tree_cand, chain_cand;
+  int tv0 = 0, tv1 = 0, tv2 = 0, tv3 = 0, e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+  run(0, false, 0, plain, tv0, e0);
+  run(7, true, 0, tree_full, tv1, e1);
+  run(7, true, 32, tree_cand, tv2, e2);
+  run(7, false, 32, chain_cand, tv3, e3);
+  expect(plain.size() == 8 && plain == tree_full && plain == tree_cand && plain == chain_cand && e0 + e1 + e2 + e3 == 0,
+         "masked trees: 8 constrained requests (greedy + sampled) with draft trees == plain decoding, full rows and candidate rows");
+  expect(tv1 > 0 && tv2 > 0, "masked trees: constrained requests verified trees (" + std::to_string(tv1) + " full rows, " + std::to_string(tv2) + " candidates)");
+}
+
 // A drafter whose drafts are trees (StepModel:draft_parents). One greedy
 // request verifies its tree (SpecSeg:parent) and accepts the walked rows (SpecAccept:path), side leaves included; the
 // output == plain decoding and == the same drafts as chains; sampled requests and the lookup's drafts verify chains
@@ -7376,6 +7422,7 @@ int main() {
   test_batch_engine();
   test_cands();
   test_masked_cands();
+  test_masked_trees();
   test_tree_spec();
   test_early_events();
   test_join_step();
