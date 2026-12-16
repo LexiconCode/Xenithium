@@ -273,6 +273,9 @@ class StepModel {
   // largest T the model serves (0 = none: logits() only). The engine uses it when every host request of the step reads
   // only its top_k (Sampler::cands_ok, no mask, no logprobs).
   virtual int cand_tiles() const { return 0; }
+  // The equal parts logits_cands' rows come in (cards: each part's top T tiles of 16 per HeadCands::run, a part's tiles
+  // together). 0 = unknown: no masked candidates (BatchEngine::masked_cands needs each part's bound).
+  virtual int cand_cards() const { return 0; }
   virtual int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
     (void)rows, (void)T, (void)ids, (void)vals;
     return 0;
@@ -584,6 +587,23 @@ class BatchEngine final : public Engine {
   // or 0 when one of them reads more than its top_k (a mask, a modifier, top_k off or above cand_tiles(), logprobs
   // without device_logprobs() or above kDevLpTop best).
   int cands_for(const std::vector<const Req *> &reqs) const;
+
+ public:
+  // A constrained row on the candidate path. ids / vals: the row's n candidates, `parts` equal blocks of whole 16-column
+  // tiles, each block holding its part's T best tiles (by tile maximum; HeadCands). Keeps the allowed candidates in
+  // fid / fval and says whether a draw over them is the draw over the masked full row: every allowed token is a
+  // candidate, or the need-th best allowed candidate (need = top_k, 1 for greedy) beats every part's bound strictly (a
+  // token outside the candidates is at most its part's T-th best tile maximum). An all-zero mask is no mask (as
+  // Sampler::prepare): every candidate kept, exact.
+  static bool masked_cands(const uint64_t *allowed, int64_t vocab, const int32_t *ids, const float *vals, int n, int T, int parts, int need,
+                           std::vector<int32_t> &fid, std::vector<float> &fval);
+
+ private:
+  // A request's draw on its candidate row under its constraint (sample_rows): -1 = the full row decides.
+  int32_t masked_pick(Req &r, const int32_t *ids, const float *vals, int n);
+  // Whether the constraint constrains a step whose rows carry these tokens (drafts): it constrains now, or it waits for a
+  // token among them (a draft </think>: the rows after it are constrained).
+  static bool constrains(const Req &r, const int32_t *t, int n);
   static constexpr int kDevLpTop = 20;  // the most top_logprobs the model's records carry (kernels::kLpMaxTop)
   void retire(size_t i, Finish f);
   // pages for the next decode step of the requests in cand (indexes in active_), oldest admitted first; when
@@ -757,6 +777,7 @@ class BatchEngine final : public Engine {
   // first token does not keep its request out of the step that follows it.
   void publish_early(std::vector<Event> &evs);
   std::vector<float> logits_;
+  int cand_T_ = 0;  // the T of the step's candidate rows
   std::vector<int32_t> cand_ids_;  // the step's candidate rows (StepModel:logits_cands)
   std::vector<float> cand_vals_;
   std::deque<std::pair<int, double>> pf_samples_;  // recent prefill calls: (rows, ms)

@@ -296,7 +296,22 @@ bool Sampler::cands_ok(int T) const {
          p_.repetition_penalty == 1.0f && p_.frequency_penalty == 0.0f && p_.presence_penalty == 0.0f;
 }
 
+bool Sampler::cands_ok_masked(int T) const {
+  if (p_.temperature > 0.0f) return cands_ok(T);
+  return T >= 1 && p_.logit_bias.empty() && p_.repetition_penalty == 1.0f && p_.frequency_penalty == 0.0f && p_.presence_penalty == 0.0f;
+}
+
 void Sampler::prepare_cands(const int32_t *ids, const float *vals, int n, Row &row) const {
+  if (p_.temperature <= 0.0f) {  // == prepare()'s greedy branch with no touched token: the best value, ties to the lowest id
+    row.mods.clear();
+    row.idx.clear();
+    row.w.clear();
+    row.pick = -1;
+    float best = kNegInf;
+    for (int i = 0; i < n; ++i)
+      if (row.pick < 0 || vals[i] > best || (vals[i] == best && ids[i] < row.pick)) row.pick = ids[i], best = vals[i];
+    return;
+  }
   // == prepare()'s candidate branch with no touched token: its select_top keeps the k best raw values (value
   // descending, lower id first), which the candidates hold (cands_ok); keep_top then sorts the same pairs the same way.
   row.mods.clear();
@@ -351,6 +366,7 @@ int32_t Sampler::walk(const Row &row) const {
 
 int32_t Sampler::sample_cands(const int32_t *ids, const float *vals, int n) {
   prepare_cands(ids, vals, n, cur_);
+  if (cur_.pick >= 0) return cur_.pick;  // greedy (a masked request: cands_ok_masked)
   if (cur_.idx.empty()) return -1;  // the full row decides (sample())
   return walk(cur_);
 }
@@ -385,7 +401,9 @@ int32_t Sampler::sample(const float *logits, int64_t vocab, TokenLogprob *lp, in
   if (pick < 0) {
     if (cur_.idx.empty()) {  // nothing finite is left (every allowed logit -inf): the first allowed / raw argmax
       std::vector<int32_t> one;
-      top_ids(logits, vocab, 1, nullptr, one);
+      // the best allowed token (the lowest id among equals): a mask is never left for the raw argmax
+      if (allowed) select_top(logits, vocab, 1, [&](int64_t i) { return bit(allowed, i); }, one);
+      if (one.empty()) top_ids(logits, vocab, 1, nullptr, one);  // no mask, or an all-zero one (ignored, as prepare())
       pick = one.empty() ? 0 : one[0];
     } else {
       pick = walk(cur_);

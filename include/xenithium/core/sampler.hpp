@@ -119,6 +119,10 @@ class Sampler {
   // left empty (every candidate -inf) needs the full row: speculate_row / sample_cands must not be called then
   // (row.idx.empty() && row.pick < 0); sample_cands returns -1 in that case without drawing.
   bool cands_ok(int T) const;
+  // A constrained request's candidate path (BatchEngine::masked_cands): cands_ok, or greedy (temperature 0, which a
+  // token mask keeps off the device pick) with no modifiers. prepare_cands of a greedy sampler = the best candidate.
+  bool cands_ok_masked(int T) const;
+  bool greedy_pick() const { return p_.temperature <= 0.0f; }
   void prepare_cands(const int32_t *ids, const float *vals, int n, Row &row) const;
   int32_t sample_cands(const int32_t *ids, const float *vals, int n);
 

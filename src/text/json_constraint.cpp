@@ -775,6 +775,7 @@ class Constraint final : public core::TokenConstraint {
   Constraint(const Spec &s, int32_t start_after);
   const uint64_t *allowed() override;
   void accept(int32_t token) override;
+  int32_t waiting_for() const override { return wait_; }
   bool failed() const { return failed_; }
   bool complete() const;
   int computed = 0;

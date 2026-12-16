@@ -35,6 +35,9 @@ class TokenConstraint {
   // Bitset over the vocabulary (bit t of word t / 64) of the tokens allowed next; null = any token.
   virtual const uint64_t* allowed() = 0;
   virtual void accept(int32_t token) = 0;
+  // The token the constraint waits for before it constrains anything (a thinking chat's </think>), -1 = constraining
+  // now. While it waits allowed() is null and the request decodes as an unconstrained one (the engine's fast paths).
+  virtual int32_t waiting_for() const { return -1; }
 };
 
 // Immutable and shared by every request that uses it (the server caches compiled grammars).
