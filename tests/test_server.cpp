@@ -34,6 +34,7 @@
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/json_constraint.hpp"
+#include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/http.hpp"
 #include "xenithium/util/json.hpp"
@@ -1101,6 +1102,7 @@ class FakeModel final : public core::StepModel {
   bool rich = false;
   int cand_T = 0, cand_calls = 0;
   int cand_tiles() const override { return cand_T; }
+  int cand_cards() const override { return cand_T > 0 ? 2 : 0; }  // the two halves
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override {
     ++cand_calls;
     if (T < 1 || T > cand_T || vocab_ % 32) ++errors;
@@ -1507,6 +1509,242 @@ void test_cands() {
            "cands: 21 seeded sampled requests (top_k 1-32, top_p, min_p, nothing-finite rows) == the full-row path, depth " + std::to_string(depth));
     expect(calls[0] == 0 && calls[1] > 0 && full[1] < full[0],
            "cands: the candidate path served the eligible steps (" + std::to_string(calls[1]) + " calls; full-row fetches " + std::to_string(full[0]) + " -> " +
+               std::to_string(full[1]) + "), depth " + std::to_string(depth));
+  }
+}
+
+
+// A test constraint: the tokens allowed after a state are a hash-chosen share of the vocabulary (density per mille,
+// 0 = one token), the state being the tokens accepted so far; optionally it waits for one token first (a </think>).
+class HashMask final : public core::TokenConstraint {
+ public:
+  HashMask(int64_t vocab, int per_mille, int32_t wait) : V_(vocab), pm_(per_mille), wait_(wait), m_(static_cast<size_t>((vocab + 63) / 64)) {}
+  const uint64_t *allowed() override {
+    if (wait_ >= 0) return nullptr;
+    std::fill(m_.begin(), m_.end(), 0);
+    const uint64_t st = util_mix(h_);
+    if (pm_ == 0) {
+      const int64_t t = static_cast<int64_t>(st % static_cast<uint64_t>(V_));
+      m_[static_cast<size_t>(t >> 6)] |= uint64_t{1} << (t & 63);
+    } else {
+      for (int64_t t = 0; t < V_; ++t)
+        if (util_mix(st ^ static_cast<uint64_t>(t) * 0x9E3779B97F4A7C15ull) % 1000 < static_cast<uint64_t>(pm_)) m_[static_cast<size_t>(t >> 6)] |= uint64_t{1} << (t & 63);
+    }
+    return m_.data();
+  }
+  void accept(int32_t t) override {
+    if (wait_ >= 0) {
+      if (t == wait_) wait_ = -1;
+      return;
+    }
+    h_ = util_mix(h_ ^ static_cast<uint64_t>(t + 1));
+  }
+  int32_t waiting_for() const override { return wait_; }
+  static uint64_t util_mix(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ull;
+    return x ^ (x >> 33);
+  }
+
+ private:
+  int64_t V_;
+  int pm_;
+  int32_t wait_;
+  uint64_t h_ = 1;
+  std::vector<uint64_t> m_;
+};
+struct HashMaskSpec final : core::ConstraintSpec {
+  int64_t V;
+  int pm;
+  int32_t wait;
+  HashMaskSpec(int64_t v, int p, int32_t w) : V(v), pm(p), wait(w) {}
+  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<HashMask>(V, pm, wait); }
+};
+
+// The candidate rows of a full row as the fake model's halves (FakeModel::logits_cands), for the sampler-level check.
+int cands_of(const std::vector<float> &row, int V, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+  const int half = V / 2, nt = half / 16, n = 2 * T * 16;
+  ids.assign(static_cast<size_t>(n), 0);
+  vals.assign(ids.size(), 0.0f);
+  size_t o = 0;
+  for (int c = 0; c < 2; ++c) {
+    std::vector<std::pair<float, int>> tm;
+    for (int t = 0; t < nt; ++t) {
+      float m = -std::numeric_limits<float>::infinity();
+      for (int j = 0; j < 16; ++j) m = std::max(m, row[static_cast<size_t>(c * half + t * 16 + j)]);
+      tm.push_back({m, t});
+    }
+    std::stable_sort(tm.begin(), tm.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    std::vector<int> sel;
+    for (int i = 0; i < T; ++i) sel.push_back(tm[static_cast<size_t>(i)].second);
+    std::sort(sel.begin(), sel.end());
+    for (int t : sel)
+      for (int j = 0; j < 16; ++j, ++o) {
+        ids[o] = c * half + t * 16 + j;
+        vals[o] = row[static_cast<size_t>(ids[o])];
+      }
+  }
+  return n;
+}
+
+// Masked candidates (BatchEngine::masked_cands): a draw over the allowed candidates it calls exact == the draw over the
+// masked full row, on random rows (ties, -inf runs) x masks (dense, sparse, one token, none) x sampling settings; the
+// engine with a constraint on candidate rows == on full rows (greedy and sampled, plain and speculative steps, a
+// constraint that waits for a token first), and serves those steps from the candidates.
+void test_masked_cands() {
+  const int V = 4096, T = 32;
+  {
+    std::mt19937_64 rng(42);
+    int exact = 0, total = 0, wrong = 0;
+    std::string first;
+    std::vector<float> row(static_cast<size_t>(V));
+    std::vector<int32_t> ids, fid;
+    std::vector<float> vals, fval;
+    std::vector<uint64_t> mask(static_cast<size_t>(V / 64));
+    for (int it = 0; it < 6000; ++it) {
+      const int kind = it % 6;
+      for (int i = 0; i < V; ++i) {
+        const uint64_t h = rng();
+        row[static_cast<size_t>(i)] = kind == 5 && (h & 7) == 0 ? -std::numeric_limits<float>::infinity() : 0.25f * static_cast<float>(h % 24) - 2.0f;
+      }
+      if (kind == 4) row[static_cast<size_t>(rng() % V)] = 6.0f;  // a peaked row
+      std::fill(mask.begin(), mask.end(), 0);
+      const int mk = (it / 6) % 4;  // dense, sparse, one, none
+      for (int t = 0; t < V; ++t) {
+        const uint64_t h = rng() % 1000;
+        if ((mk == 0 && h < 500) || (mk == 1 && h < 8)) mask[static_cast<size_t>(t >> 6)] |= uint64_t{1} << (t & 63);
+      }
+      if (mk == 2) {
+        const int t = static_cast<int>(rng() % V);
+        mask[static_cast<size_t>(t >> 6)] |= uint64_t{1} << (t & 63);
+      }
+      core::SamplingParams p;
+      const int sk = (it / 24) % 5;
+      p.temperature = sk == 0 ? 0.0f : sk == 1 ? 0.7f : 1.1f;
+      p.top_k = sk == 0 ? 0 : sk == 2 ? 1 : sk == 3 ? 32 : 20;
+      p.top_p = sk == 4 ? 0.8f : 1.0f;
+      p.min_p = sk == 1 ? 0.05f : 0.0f;
+      p.has_seed = true;
+      p.seed = static_cast<uint64_t>(it);
+      core::Sampler full(p, {1, 2, 3}), cand(p, {1, 2, 3});
+      if (!cand.cands_ok_masked(T)) continue;
+      const int n = cands_of(row, V, T, ids, vals);
+      const int need = cand.greedy_pick() ? 1 : p.top_k;
+      ++total;
+      if (!core::BatchEngine::masked_cands(mask.data(), V, ids.data(), vals.data(), n, T, 2, need, fid, fval)) continue;
+      const int32_t a = full.sample(row.data(), V, nullptr, 0, mask.data());
+      const int32_t b = cand.sample_cands(fid.data(), fval.data(), static_cast<int>(fid.size()));
+      if (b < 0) continue;  // nothing finite kept: the full row decides (as without a mask)
+      ++exact;
+      if (a != b) {
+        ++wrong;
+        if (first.empty()) first = "row " + std::to_string(it) + " mask " + std::to_string(mk) + " settings " + std::to_string(sk) + ": full " + std::to_string(a) + " cands " + std::to_string(b);
+      }
+    }
+    expect(wrong == 0 && exact > total / 5, "masked cands: every draw called exact == the masked full row's (" + std::to_string(exact) + " exact of " +
+                                                std::to_string(total) + " rows, " + std::to_string(wrong) + " differ)" + (first.empty() ? "" : ": " + first));
+  }
+  struct Cfg {
+    float t, top_p, min_p;
+    int top_k;
+  };
+  const std::vector<Cfg> cfgs = {{0.0f, 1.0f, 0.0f, 0}, {0.7f, 1.0f, 0.0f, 20}, {1.0f, 0.9f, 0.0f, 32}, {0.6f, 1.0f, 0.05f, 1}};
+  const std::vector<int> densities = {500, 30, 0};
+  for (int depth : {0, 3}) {
+    // the token the waiting constraints wait for: the 8th of an unconstrained run of the first request
+    int32_t wait_tok = -1;
+    {
+      FakeModel fm(1, 4096, 16, V);
+      fm.rich = true;
+      fm.depth = depth;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.adaptive_depth = false;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0.0f;
+      p.max_tokens = 20;
+      e.submit(1, prompt_of(0, 9), p);
+      c.wait(1, 30);
+      e.stop();
+      if (c.toks[1].size() > 8) wait_tok = c.toks[1][7];
+    }
+    std::vector<std::map<uint64_t, std::vector<int32_t>>> out(2);
+    std::vector<int> calls(2), full(2);
+    for (int v = 0; v < 2; ++v) {
+      FakeModel fm(1, 4096, 16, V);
+      fm.rich = true;
+      fm.depth = depth;
+      fm.cand_T = v ? T : 0;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.adaptive_depth = false;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      size_t sent = 0;
+      for (size_t i = 0; i < cfgs.size(); ++i)
+        for (size_t d = 0; d < densities.size(); ++d)
+          for (int w = 0; w < 2; ++w) {
+            core::SamplingParams p;
+            p.temperature = cfgs[i].t;
+            p.top_p = cfgs[i].top_p;
+            p.min_p = cfgs[i].min_p;
+            p.top_k = cfgs[i].top_k;
+            p.has_seed = true;
+            p.seed = 300 + 100 * i + 10 * d + w;
+            p.max_tokens = 40;
+            p.ignore_eos = densities[d] == 0;  // one allowed token: never the EOS by chance
+            p.constraint = std::make_shared<HashMaskSpec>(V, densities[d], w ? wait_tok : -1);
+            const uint64_t id = 1 + i * 100 + d * 10 + static_cast<uint64_t>(w);
+            e.submit(id, w ? prompt_of(0, 9) : prompt_of(static_cast<int>(i * 7 + d), 9), p);
+            c.wait(++sent, 60);
+          }
+      e.stop();
+      out[static_cast<size_t>(v)] = c.toks;
+      calls[static_cast<size_t>(v)] = fm.cand_calls;
+      full[static_cast<size_t>(v)] = fm.logits_calls;
+      expect(fm.errors == 0, "masked cands: no model misuse (depth " + std::to_string(depth) + (v ? ", candidates)" : ", full rows)"));
+    }
+    // every token after the wait obeys the mask (replayed)
+    int bad = 0, bad0 = 0;
+    std::string where;
+    for (const auto &[id, toks] : out[0]) {
+      const size_t d = ((id - 1) / 10) % 10;
+      HashMask m(V, densities[d], (id - 1) % 10 ? wait_tok : -1);
+      for (size_t q = 0; q < toks.size(); ++q) {
+        const uint64_t *a = m.allowed();
+        if (a && !((a[toks[q] >> 6] >> (toks[q] & 63)) & 1)) {
+          ++bad0;
+          if (where.size() < 300) where += " [id " + std::to_string(id) + " pos " + std::to_string(q) + " tok " + std::to_string(toks[q]) + " of " + std::to_string(toks.size()) + "]";
+        }
+        m.accept(toks[q]);
+      }
+    }
+    std::printf("masked cands depth %d: full-row path disallowed %d:%s\n", depth, bad0, where.c_str());
+    for (const auto &[id, toks] : out[1]) {
+      const size_t i = (id - 1) / 100, d = ((id - 1) / 10) % 10;
+      const bool w = (id - 1) % 10;
+      HashMask m(V, densities[d], w ? wait_tok : -1);
+      for (int32_t t : toks) {
+        const uint64_t *a = m.allowed();
+        if (a && !((a[t >> 6] >> (t & 63)) & 1)) ++bad;
+        m.accept(t);
+      }
+      (void)i;
+    }
+    const size_t want = cfgs.size() * densities.size() * 2;
+    expect(out[0].size() == want && out[0] == out[1] && bad == 0 && bad0 == 0,
+           "masked cands: " + std::to_string(want) + " constrained requests (greedy + sampled, dense / sparse / one-token masks, waiting for a token) on candidate rows == on full rows, every token allowed, depth " +
+               std::to_string(depth) + " (" + std::to_string(bad) + " disallowed)");
+    expect(wait_tok >= 0 && calls[0] == 0 && calls[1] > 0 && full[1] < full[0],
+           "masked cands: constrained steps served from the candidates (" + std::to_string(calls[1]) + " calls; full-row fetches " + std::to_string(full[0]) + " -> " +
                std::to_string(full[1]) + "), depth " + std::to_string(depth));
   }
 }
@@ -2957,6 +3195,39 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
   expect(good == good_total, label + ": every valid document is offered token by token, ends complete, no dead state (" + std::to_string(good) + " / " +
                                  std::to_string(good_total) + ")" + (first_fail.empty() ? "" : "; " + first_fail));
   expect(bad == bad_total, label + ": every invalid document is refused (" + std::to_string(bad) + " / " + std::to_string(bad_total) + ")");
+  if (text::xgrammar_available()) {
+    // xgrammar serves the schemas the native grammar refuses; on the ones both take it must accept every document the
+    // native grammar accepts (it may accept some the native one refuses: whitespace, property order; counted, shown)
+    std::string xerr, miss, extra;
+    const auto xv = text::XgrammarVocab::build(tok, vocab, {eos}, {}, xerr);
+    int agree = 0, total = 0, looser = 0, known = 0;
+    for (const auto &c : cases) {
+      if (c.raw || !xv) continue;
+      const auto xs = text::compile_xgrammar_constraint(*xv, text::XgrammarKind::json_schema, c.schema, -1, xerr);
+      if (!xs) {
+        miss += std::string(" [compile ") + c.schema + ": " + xerr + "]";
+        continue;
+      }
+      for (const char *d : c.good) {
+        ++total;
+        const auto r = text::walk_xgrammar(*xs, tok.encode(d));
+        if (r.first_rejected < 0 && r.complete) ++agree;
+        else if (std::strchr(d, '\\') && std::strstr(c.schema, "Length")) ++known;  // xgrammar: a length-bounded string has no escapes
+        else miss += std::string(" [") + d + "]";
+      }
+      for (const char *d : c.bad) {
+        const auto r = text::walk_xgrammar(*xs, tok.encode(d));
+        if (r.first_rejected < 0 && r.complete) {
+          ++looser;
+          extra += std::string(" [") + d + "]";
+        }
+      }
+    }
+    expect(xv && agree + known == total && known <= 1,
+           label + ": xgrammar's JSON schemas accept every document the native grammar accepts (" + std::to_string(agree) + " / " + std::to_string(total) +
+               ", " + std::to_string(known) + " the known difference: escapes in a length-bounded string)" + miss);
+    std::printf("%s: xgrammar accepts %d documents the native grammar refuses:%s\n", label.c_str(), looser, extra.c_str());
+  }
   {
     json::Value s;
     json::parse(R"({"type":"string","pattern":"a+"})", s);
@@ -3030,11 +3301,214 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
   (void)computed;
 }
 
+// xgrammar (regex, EBNF / Lark grammars, structural tags, the JSON schemas the native grammar refuses): the same walks.
+// Skipped (one line) in a build without it.
+void xgrammar_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, const std::string &label, bool timing) {
+  if (!text::xgrammar_available()) {
+    std::printf("%s: built without xgrammar, its cases skipped\n", label.c_str());
+    return;
+  }
+  std::string err;
+  std::vector<int32_t> markup;
+  for (const char *mk : {"<think>", "</think>", "<tool_call>", "</tool_call>"})
+    if (const int32_t id = tok.token_id(mk); id >= 0 && tok.is_special(id)) markup.push_back(id);
+  const auto xv = text::XgrammarVocab::build(tok, vocab, {eos}, markup, err);
+  expect(xv != nullptr, label + ": xgrammar vocabulary built (" + err + ")");
+  if (!xv) return;
+  using K = text::XgrammarKind;
+  struct Case {
+    K kind;
+    const char *src;
+    std::vector<const char *> good, bad;
+  };
+  const std::vector<Case> cases = {
+      {K::regex, R"([A-Z]{3}-[0-9]{4})", {"ABC-1234", "ZZZ-0000"}, {"AB-1234", "ABC-12345", "abc-1234", " ABC-1234"}},
+      {K::regex, R"((yes|no|maybe)\.)", {"yes.", "maybe."}, {"yes", "nope.", "yes.."}},
+      {K::grammar, R"(root ::= "SELECT " column " FROM " table " WHERE " column " = " number
+column ::= "name" | "email"
+table ::= "users" | "orders"
+number ::= [0-9]+)",
+       {"SELECT name FROM users WHERE email = 42"}, {"SELECT id FROM users WHERE email = 42", "SELECT name FROM users", "select name FROM users WHERE email = 1"}},
+      {K::grammar, R"g(root ::= expr
+expr ::= term (("+" | "-") term)*
+term ::= [0-9]+ | "(" expr ")")g",
+       {"1+2", "(1+2)-(3-(4+5))", "42"}, {"(1+2", "1++2", "()", "1+"}},
+      {K::grammar, R"(start: ANSWER
+ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
+      {K::json_schema, R"({"type":"object","properties":{"code":{"type":"string","pattern":"^[a-z]{2}[0-9]$"}},"required":["code"]})",
+       {R"({"code": "ab1"})", R"({"code":"zz9"})"}, {R"({"code": "AB1"})", R"({"code": "abc"})", R"({})"}},
+      {K::structural_tag,
+       R"({"type":"structural_tag","format":{"type":"triggered_tags","triggers":["<f>"],"tags":[{"type":"tag","begin":"<f>","content":{"type":"json_schema","json_schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}},"end":"</f>"}]}})",
+       {"just text", "call <f>{\"a\": 1}</f> done"}, {"call <f>{\"a\": \"x\"}</f>", "call <f>{\"b\": 1}</f>"}},
+      {K::structural_tag,  // vLLM's older form
+       R"({"structures":[{"begin":"<f>","schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},"end":"</f>"}],"triggers":["<f>"]})",
+       {"x <f>{\"a\": 2}</f>"}, {"x <f>{\"a\": true}</f>"}},
+  };
+  int good = 0, good_total = 0, bad = 0, bad_total = 0;
+  std::string fails;
+  for (const auto &c : cases) {
+    const auto spec = text::compile_xgrammar_constraint(*xv, c.kind, c.src, -1, err);
+    if (!spec) {
+      fails += std::string(" [") + text::xgrammar_kind_name(c.kind) + " did not compile: " + err + "]";
+      good_total += static_cast<int>(c.good.size());
+      bad_total += static_cast<int>(c.bad.size());
+      continue;
+    }
+    for (const char *d : c.good) {
+      ++good_total;
+      const auto r = text::walk_xgrammar(*spec, tok.encode(d));
+      if (r.first_rejected < 0 && r.complete) ++good;
+      else fails += std::string(" [good ") + d + ": rejected at " + std::to_string(r.first_rejected) + (r.complete ? "" : ", incomplete") + "]";
+    }
+    for (const char *d : c.bad) {
+      ++bad_total;
+      const auto r = text::walk_xgrammar(*spec, tok.encode(d));
+      if (r.first_rejected >= 0 || !r.complete) ++bad;
+      else fails += std::string(" [bad accepted: ") + d + "]";
+    }
+  }
+  expect(good == good_total && bad == bad_total, label + ": xgrammar " + std::to_string(good) + "/" + std::to_string(good_total) + " valid documents walk, " +
+                                                     std::to_string(bad) + "/" + std::to_string(bad_total) + " invalid refused" + fails);
+  {  // errors are messages, not crashes
+    std::string e1, e2, e3;
+    const bool r1 = !text::compile_xgrammar_constraint(*xv, K::regex, "(ab", -1, e1);
+    const bool r2 = !text::compile_xgrammar_constraint(*xv, K::grammar, "root ::= (", -1, e2);
+    const bool r3 = !text::compile_xgrammar_constraint(*xv, K::structural_tag, "not json", -1, e3);
+    expect(r1 && r2 && r3 && !e1.empty() && !e2.empty() && !e3.empty(), label + ": invalid regex / grammar / structural tag -> an error message (" + e1 + " | " + e2 + " | " + e3 + ")");
+  }
+  {  // free until </think>, then constrained
+    const int32_t think_end = tok.token_id("</think>");
+    const auto spec = text::compile_xgrammar_constraint(*xv, K::regex, "[0-9]+", think_end, err);
+    std::vector<int32_t> ids = tok.encode("thinking freely ");
+    ids.push_back(think_end);
+    const auto tail = tok.encode("123");
+    ids.insert(ids.end(), tail.begin(), tail.end());
+    std::vector<int32_t> bad_ids = ids;
+    const auto x = tok.encode("x");
+    bad_ids.insert(bad_ids.end(), x.begin(), x.end());
+    const auto r = text::walk_xgrammar(*spec, ids);
+    expect(think_end >= 0 && spec && r.first_rejected < 0 && r.complete && text::walk_xgrammar(*spec, bad_ids).first_rejected >= 0,
+           label + ": xgrammar: a thinking chat is free until </think>, then constrained");
+  }
+  {  // a complete document offers only EOS
+    const auto spec = text::compile_xgrammar_constraint(*xv, K::regex, "ok", -1, err);
+    auto k = spec->start();
+    for (int32_t t : tok.encode("ok")) k->accept(t);
+    const uint64_t *m = k->allowed();
+    int on = 0;
+    for (int64_t t = 0; m && t < vocab; ++t) on += (m[t >> 6] >> (t & 63)) & 1;
+    expect(m && on == 1 && ((m[eos >> 6] >> (eos & 63)) & 1), label + ": xgrammar: a complete document offers only EOS (" + std::to_string(on) + " offered)");
+  }
+  if (const int32_t tc = tok.token_id("<tool_call>"), tce = tok.token_id("</tool_call>"); tc >= 0 && tce >= 0 && tok.is_special(tc)) {
+    // a structural tag names the special tokens; they are matched as those tokens, not as their spelling
+    const char *st = R"({"type":"structural_tag","format":{"type":"tag","begin":{"type":"token","token":"<tool_call>"},
+      "content":{"type":"json_schema","json_schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
+      "end":{"type":"token","token":"</tool_call>"}}})";
+    const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, st, -1, err);
+    // encode() parses special-token text into the token; encode_data() keeps it as plain text (several tokens)
+    std::vector<int32_t> good{tc}, spelled = tok.encode_data("<tool_call>");
+    for (int32_t t : tok.encode(R"({"name": "desktop"})")) {
+      good.push_back(t);
+      spelled.push_back(t);
+    }
+    good.push_back(tce);
+    for (int32_t t : tok.encode_data("</tool_call>")) spelled.push_back(t);
+    const auto rg = spec ? text::walk_xgrammar(*spec, good) : text::XgrammarWalk{0, false};
+    const auto rs = spec ? text::walk_xgrammar(*spec, spelled) : text::XgrammarWalk{};
+    std::string e2, e3;
+    const bool unknown = !text::compile_xgrammar_constraint(*xv, K::structural_tag,
+                                                             R"({"type":"structural_tag","format":{"type":"token","token":"<no_such_token>"}})", -1, e2);
+    const bool non_markup = !text::compile_xgrammar_constraint(*xv, K::structural_tag,
+                                                                R"({"type":"structural_tag","format":{"type":"token","token":"<|im_start|>"}})", -1, e3);
+    // free text with a call triggered by the special token, spelled as text in the tag (Qwen's tool call)
+    const auto trig = text::compile_xgrammar_constraint(*xv, K::structural_tag,
+        R"({"type":"structural_tag","format":{"type":"triggered_tags","triggers":["<tool_call>"],"tags":[{"type":"tag","begin":"<tool_call>",
+          "content":{"type":"json_schema","json_schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},"end":"</tool_call>"}]}})",
+        -1, err);
+    std::vector<int32_t> tg = tok.encode("Sure. ");
+    tg.insert(tg.end(), good.begin(), good.end());
+    std::vector<int32_t> tb = tok.encode("Sure. ");
+    tb.push_back(tc);
+    for (int32_t t : tok.encode(R"({"nam": 1})")) tb.push_back(t);
+    // the trigger spelled as plain text is still the tag's begin (matched by bytes, as vLLM's vocabulary does)
+    std::vector<int32_t> tsp = tok.encode("Sure. ");
+    for (int32_t t : tok.encode_data("<tool_call>")) tsp.push_back(t);
+    for (int32_t t : tok.encode(R"({"nam": 1})")) tsp.push_back(t);
+    const auto rsp = trig ? text::walk_xgrammar(*trig, tsp) : text::XgrammarWalk{};
+    std::printf("%s: xgrammar triggered tag, trigger spelled as text then a bad call: rejected at %d (of %zu tokens)\n", label.c_str(), rsp.first_rejected, tsp.size());
+    const auto rt = trig ? text::walk_xgrammar(*trig, tg) : text::XgrammarWalk{0, false};
+    const auto rtb = trig ? text::walk_xgrammar(*trig, tb) : text::XgrammarWalk{};
+    expect(trig && rt.first_rejected < 0 && rt.complete && rtb.first_rejected >= 0,
+           label + ": xgrammar triggered tag on <tool_call>: text, then the special token opens a schema-checked call (accepted; a bad call refused at " +
+               std::to_string(rtb.first_rejected) + ")");
+    expect(non_markup && e3.find("special token") != std::string::npos, label + ": a structural tag naming another special token is refused: " + e3);
+    expect(spec && rg.first_rejected < 0 && rg.complete && rs.first_rejected >= 0 && unknown && e2.find("no_such_token") != std::string::npos,
+           label + ": xgrammar structural tag: <tool_call> / </tool_call> by name match the special tokens, their spelling is refused, an unknown name is an error (" +
+               (spec ? "" : "compile: " + err + "; ") + "by token: rejected at " + std::to_string(rg.first_rejected) + (rg.complete ? ", complete" : ", incomplete") +
+               "; spelled: rejected at " + std::to_string(rs.first_rejected) + "; " + e2 + ")");
+  }
+  if (timing) {
+    // a bigger grammar: JSON itself in EBNF, and a SQL subset
+    struct T {
+      const char *name;
+      K kind;
+      const char *src, *doc;
+    };
+    const std::vector<T> ts = {
+        {"regex", K::regex, R"([A-Za-z ]+, [0-9]{4}-[0-9]{2}-[0-9]{2}\.)", "The quick brown fox jumps over the lazy dog, 2026-12-16."},
+        {"EBNF arithmetic", K::grammar, R"g(root ::= expr
+expr ::= term (("+" | "-" | "*") term)*
+term ::= [0-9]+ | "(" expr ")")g", "(12+34)*(56-(7+8))-((9*10)+11)*12"},
+        {"EBNF SQL subset", K::grammar, R"g(root ::= "SELECT " cols " FROM " ident (" WHERE " cond)? (" ORDER BY " ident (" ASC" | " DESC")?)? (" LIMIT " num)? ";"
+cols ::= "*" | ident (", " ident)*
+cond ::= pred ((" AND " | " OR ") pred)*
+pred ::= ident (" = " | " < " | " > " | " <> ") value
+value ::= num | "'" [^']* "'"
+ident ::= [a-z_] [a-z0-9_]*
+num ::= [0-9]+)g", "SELECT name, email FROM users WHERE age > 30 AND city = 'Chicago' ORDER BY name ASC LIMIT 10;"},
+        {"Lark key=value lines", K::grammar, R"g(start: line+
+line: KEY "=" VALUE "\n"
+KEY: /[a-z]+/
+VALUE: /[A-Za-z0-9 ]+/)g", "host=example\nport=8080\nmode=fast\n"},
+        {"EBNF key=value lines (same language)", K::grammar, R"g(root ::= line+
+line ::= [a-z]+ "=" [A-Za-z0-9 ]+ "\n")g", "host=example\nport=8080\nmode=fast\n"},
+        {"regex key=value lines (same language)", K::regex, R"g(([a-z]+=[A-Za-z0-9 ]+\n)+)g", "host=example\nport=8080\nmode=fast\n"},
+        {"JSON schema", K::json_schema, R"({"type":"object","properties":{"title":{"type":"string"},"year":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}}},"required":["title","year","tags"]})",
+         R"({"title": "The quick brown fox jumps over the lazy dog", "year": 1999, "tags": ["animals", "classic", "pangram"]})"},
+    };
+    for (const auto &t : ts) {
+      const auto c0 = std::chrono::steady_clock::now();
+      const auto spec = text::compile_xgrammar_constraint(*xv, t.kind, t.src, -1, err);
+      const double compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+      if (!spec) continue;
+      const auto ids = tok.encode(t.doc);
+      auto k = spec->start();
+      std::vector<double> us;
+      for (int32_t id : ids) {
+        const auto m0 = std::chrono::steady_clock::now();
+        k->allowed();
+        us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - m0).count());
+        k->accept(id);
+      }
+      std::sort(us.begin(), us.end());
+      std::printf("%s: xgrammar %s: compile %.1f ms; mask per token over %zu tokens: median %.0f us, max %.0f us\n", label.c_str(), t.name, compile_ms,
+                  us.size(), us[us.size() / 2], us.back());
+    }
+  }
+}
+
 void test_constraint(const std::string &tokdir) {
   text::Tokenizer tok;
   std::string err;
   if (!tok.load(tokdir, err)) return;
   constraint_cases(tok, kVocab, tok.token_id("<|im_end|>"), "structured output (byte vocab)", false);
+  xgrammar_cases(tok, kVocab, tok.token_id("<|im_end|>"), "structured output (byte vocab)", false);
+  // XEN_TEST_TOKENIZER: another real tokenizer directory (only its tokenizer files are read) for xgrammar's cases + timing
+  if (const char *xt = std::getenv("XEN_TEST_TOKENIZER"); xt && *xt) {
+    text::Tokenizer xtok;
+    if (xtok.load(xt, err)) xgrammar_cases(xtok, xtok.vocab_size(), xtok.token_id("<|im_end|>"), std::string("structured output (") + xt + ")", true);
+    else std::printf("XEN_TEST_TOKENIZER %s: %s\n", xt, err.c_str());
+  }
   const char *home = std::getenv("HOME");
   const std::string real = home ? std::string(home) + "/models/qwen38-w4a16" : "";
   text::Tokenizer qt;
@@ -4693,10 +5167,30 @@ void test_server(const std::string &tokdir) {
   }
   {
     int st = 0;
-    post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_regex\":\"a+\"}", &st);
-    expect(st == 400, "server: guided_regex answers 400");
-    post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_json\":{\"type\":\"string\",\"pattern\":\"a\"}}", &st);
-    expect(st == 400, "server: a schema with pattern answers 400");
+    // regex, grammars, structural tags and the schemas the native grammar refuses (pattern) go to xgrammar: served when it
+    // is built in, 400 with the reason otherwise
+    const bool xg = text::xgrammar_available();
+    const int want = xg ? 200 : 400;
+    const std::string how = xg ? " (xgrammar)" : " (built without xgrammar: 400)";
+    post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4,\"guided_regex\":\"a+\"}", &st);
+    expect(st == want, "server: guided_regex answers " + std::to_string(st) + how);
+    post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4,\"guided_json\":{\"type\":\"string\",\"pattern\":\"a\"}}", &st);
+    expect(st == want, "server: a schema with pattern answers " + std::to_string(st) + how);
+    post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4,\"structured_outputs\":{\"grammar\":\"root ::= \\\"a\\\"+\"}}", &st);
+    expect(st == want, "server: structured_outputs.grammar answers " + std::to_string(st) + how);
+    post(r.base + "/v1/completions",
+         "{\"prompt\":\"x\",\"max_tokens\":4,\"response_format\":{\"type\":\"structural_tag\",\"format\":{\"type\":\"const_string\",\"value\":\"a\"}}}", &st);
+    expect(st == want, "server: response_format structural_tag answers " + std::to_string(st) + how);
+    post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_regex\":\"(a\"}", &st);
+    expect(st == 400, "server: an invalid guided_regex answers 400");
+    post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_grammar\":5}", &st);
+    expect(st == 400, "server: a guided_grammar that is not a string answers 400");
+    const json::Value two = post(r.base + "/v1/completions",
+                                 "{\"prompt\":\"x\",\"guided_regex\":\"a\",\"response_format\":{\"type\":\"json_object\"}}", &st);
+    const std::string two_s = json::dump(two);
+    expect(st == 400 && two_s.find("only one kind") != std::string::npos, "server: two kinds of structured output in one request answer 400 (" + two_s.substr(0, 160) + ")");
+    post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4,\"guided_regex\":\"a\",\"response_format\":{\"type\":\"text\"}}", &st);
+    expect(st == want, "server: response_format text next to a guided field is no second kind (" + std::to_string(st) + ")");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":0}", &st);
     expect(st == 400, "server: max_tokens 0 answers 400");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"model\":\"other\"}", &st);
@@ -6881,6 +7375,7 @@ int main() {
   test_sampler_fast();
   test_batch_engine();
   test_cands();
+  test_masked_cands();
   test_tree_spec();
   test_early_events();
   test_join_step();

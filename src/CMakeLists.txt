@@ -39,11 +39,30 @@ xenithium_host(xenithium_settings)
 target_link_libraries(xenithium_settings PUBLIC xenithium_util)
 
 add_library(xenithium_text STATIC
-  text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/jinja.cpp text/chat_registry.cpp
+  text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/xgrammar_constraint.cpp text/jinja.cpp text/chat_registry.cpp
   text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_qwen4.cpp
   text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/formats.cpp)
 xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
+if(XENITHIUM_XGRAMMAR)
+  set(_xg "${XENITHIUM_XGRAMMAR_SOURCE}")
+  if(NOT EXISTS "${_xg}/include/xgrammar/xgrammar.h" OR NOT EXISTS "${_xg}/3rdparty/dlpack/include/dlpack/dlpack.h"
+     OR NOT EXISTS "${_xg}/3rdparty/picojson/picojson.h")
+    message(FATAL_ERROR "XENITHIUM_XGRAMMAR=ON needs XENITHIUM_XGRAMMAR_SOURCE = an xgrammar checkout with its dlpack and picojson submodules")
+  endif()
+  # Its own CMakeLists adds -Werror and GCC's -flto=auto to every target; the library is built here instead, with this
+  # build's compiler and flags (C++ only, no Python bindings, no tvm_ffi).
+  file(GLOB_RECURSE _xg_sources CONFIGURE_DEPENDS "${_xg}/cpp/*.cc")
+  list(FILTER _xg_sources EXCLUDE REGEX "/cpp/(tvm_ffi|nanobind)/")
+  add_library(xenithium_xgrammar STATIC ${_xg_sources})
+  target_include_directories(xenithium_xgrammar PUBLIC "${_xg}/include")
+  target_include_directories(xenithium_xgrammar SYSTEM PUBLIC "${_xg}/3rdparty/picojson" "${_xg}/3rdparty/dlpack/include")
+  target_compile_definitions(xenithium_xgrammar PUBLIC XGRAMMAR_ENABLE_CPPTRACE=0)
+  target_compile_options(xenithium_xgrammar PRIVATE -O2 -w)
+  set_target_properties(xenithium_xgrammar PROPERTIES CXX_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+  target_link_libraries(xenithium_text PRIVATE xenithium_xgrammar)
+  set_source_files_properties(text/xgrammar_constraint.cpp PROPERTIES COMPILE_DEFINITIONS XENITHIUM_HAVE_XGRAMMAR=1)
+endif()
 
 add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp server/http.cpp server/server.cpp
             server/placeholder_literals.cpp server/responses.cpp  # /v1/responses

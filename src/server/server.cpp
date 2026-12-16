@@ -44,6 +44,7 @@
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/responses.hpp"
 #include "xenithium/text/json_constraint.hpp"
+#include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/failure_backoff.hpp"
 #include "xenithium/util/host_mem.hpp"
@@ -270,11 +271,59 @@ bool read_logit_bias(const Value& r, int32_t vocab, std::unordered_map<int32_t, 
   return true;
 }
 
+// A structured output request xgrammar serves (xgrammar_constraint.hpp): its kind, its source text and the request
+// field it came from (for a 400).
+struct XgRequest {
+  bool on = false;
+  text::XgrammarKind kind = text::XgrammarKind::regex;
+  std::string source, param;
+};
+
 // `response_format` (OpenAI) and the guided_json / guided_choice extensions become a JSON schema
-// the decoded text must follow.
-bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw, ApiError& err) {
+// the decoded text must follow; guided_regex / guided_grammar, structured_outputs regex / grammar / structural_tag
+// and response_format structural_tag become an xgrammar request (`xg`).
+bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw, XgRequest& xg, ApiError& err) {
   have = false;
   raw = false;
+  xg = {};
+  {  // one kind of constraint per request (vLLM's rule): two would silently drop one
+    std::vector<std::string> given;
+    for (const char* k : {"guided_json", "guided_choice", "guided_regex", "guided_grammar"})
+      if (const Value* v = r.get(k); v && !v->is_null()) given.push_back(k);
+    if (const Value* so = r.get("structured_outputs"); so && so->is_object())
+      for (const char* k : {"json", "choice", "regex", "grammar", "structural_tag", "json_object"})
+        if (const Value* v = so->get(k); v && !v->is_null() && !(v->is_bool() && !v->b)) given.push_back(std::string("structured_outputs.") + k);
+    if (const Value* rf = r.get("response_format"); rf && rf->is_object())
+      if (const std::string* t = rf->get_string("type"); t && *t != "text") given.push_back("response_format");
+    if (given.size() > 1) {
+      std::string list;
+      for (const auto& g : given) list += (list.empty() ? "" : ", ") + g;
+      err = {400, "only one kind of structured output per request (given: " + list + ")", "BadRequestError", given[1]};
+      return false;
+    }
+  }
+  auto take = [&](text::XgrammarKind kind, const Value& v, const char* param) {
+    if (v.is_string())
+      xg.source = v.str;
+    else if (kind == text::XgrammarKind::structural_tag && v.is_object())
+      xg.source = json::dump(v);
+    else {
+      err = {400, std::string(param) + (kind == text::XgrammarKind::structural_tag ? " must be an object or its JSON text" : " must be a string"),
+             "BadRequestError", param};
+      return false;
+    }
+    if (xg.source.empty()) {
+      err = {400, std::string(param) + " is empty", "BadRequestError", param};
+      return false;
+    }
+    xg.on = true;
+    xg.kind = kind;
+    xg.param = param;
+    have = true;
+    return true;
+  };
+  if (const Value* g = r.get("guided_regex"); g && !g->is_null()) return take(text::XgrammarKind::regex, *g, "guided_regex");
+  if (const Value* g = r.get("guided_grammar"); g && !g->is_null()) return take(text::XgrammarKind::grammar, *g, "guided_grammar");
   if (const Value* g = r.get("guided_json"); g && !g->is_null()) {
     if (g->is_object()) {
       schema = *g;
@@ -313,21 +362,27 @@ bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw,
     if (const Value* j = so->get("json"); j && !j->is_null()) {
       Value pick = Value::object();
       pick.set("guided_json", *j);
-      return parse_response_format(pick, schema, have, raw, err);
+      return parse_response_format(pick, schema, have, raw, xg, err);
     }
     if (const Value* ch = so->get("choice"); ch && !ch->is_null()) {
       Value pick = Value::object();
       pick.set("guided_choice", *ch);
-      return parse_response_format(pick, schema, have, raw, err);
+      return parse_response_format(pick, schema, have, raw, xg, err);
     }
-    err = {400, "structured_outputs supports json and choice only", "BadRequestError", "structured_outputs"};
+    if (const Value* x = so->get("regex"); x && !x->is_null()) return take(text::XgrammarKind::regex, *x, "structured_outputs.regex");
+    if (const Value* x = so->get("grammar"); x && !x->is_null()) return take(text::XgrammarKind::grammar, *x, "structured_outputs.grammar");
+    if (const Value* x = so->get("structural_tag"); x && !x->is_null())
+      return take(text::XgrammarKind::structural_tag, *x, "structured_outputs.structural_tag");
+    if (const Value* x = so->get("json_object"); x && x->is_bool() && x->b) {
+      Value s = Value::object();
+      s.set("type", Value::string("object"));
+      schema = s;
+      have = true;
+      return true;
+    }
+    err = {400, "structured_outputs supports json, regex, choice, grammar, json_object and structural_tag", "BadRequestError", "structured_outputs"};
     return false;
   }
-  for (const char* k : {"guided_regex", "guided_grammar"})
-    if (const Value* v = r.get(k); v && !v->is_null()) {
-      err = {400, std::string(k) + " is not supported; use response_format or guided_json", "BadRequestError", k};
-      return false;
-    }
   const Value* rf = r.get("response_format");
   if (!rf || rf->is_null()) return true;
   if (!rf->is_object()) {
@@ -363,7 +418,8 @@ bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw,
     have = true;
     return true;
   }
-  err = {400, "response_format.type must be text, json_object or json_schema", "BadRequestError", "response_format"};
+  if (*t == "structural_tag") return take(text::XgrammarKind::structural_tag, *rf, "response_format");
+  err = {400, "response_format.type must be text, json_object, json_schema or structural_tag", "BadRequestError", "response_format"};
   return false;
 }
 
@@ -653,7 +709,32 @@ struct Server::Impl final : core::EventSink {
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
 
-  std::mutex spec_mu;  // cvocab and specs: the prepare threads share them
+  std::mutex spec_mu;  // cvocab, xvocab and specs: the prepare threads share them
+  std::shared_ptr<const text::XgrammarVocab> xvocab;  // xgrammar's view of the vocabulary, built on first use
+  std::string xvocab_err;  // why it could not be (built without xgrammar, ...): every such request answers it
+  // An xgrammar constraint (regex, grammar, structural tag, or a JSON schema the native grammar refuses), shared as
+  // the native ones by its source text.
+  std::shared_ptr<const core::ConstraintSpec> constraint_xg(text::XgrammarKind kind, const std::string& source, int32_t start_after,
+                                                            std::string& err) {
+    std::lock_guard<std::mutex> lk(spec_mu);
+    if (!xvocab && xvocab_err.empty()) {
+      const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
+      xvocab = text::XgrammarVocab::build(tok, v, cfg.eos_ids, parser_markup, xvocab_err);
+      if (!xvocab && xvocab_err.empty()) xvocab_err = "xgrammar could not be set up";
+    }
+    if (!xvocab) {
+      err = xvocab_err;
+      return nullptr;
+    }
+    std::string key = std::string("x") + text::xgrammar_kind_name(kind) + std::to_string(start_after) + ":" + source;
+    if (const auto it = specs.find(key); it != specs.end()) return it->second;
+    auto spec = text::compile_xgrammar_constraint(*xvocab, kind, source, start_after, err);
+    if (!spec) return nullptr;
+    if (specs.size() >= 64) specs.clear();
+    specs.emplace(std::move(key), spec);
+    return spec;
+  }
+
   std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
     std::lock_guard<std::mutex> lk(spec_mu);
     if (!cvocab) {
@@ -2193,7 +2274,8 @@ struct Server::Impl final : core::EventSink {
     // requests; each choice gets its own walk through it.
     Value constraint_schema;
     bool constrained = false, raw_choice = false;
-    if (!parse_response_format(r, constraint_schema, constrained, raw_choice, err)) return send_error(err);
+    XgRequest xg;
+    if (!parse_response_format(r, constraint_schema, constrained, raw_choice, xg, err)) return send_error(err);
 
     auto& prompt = p.prompt;
     auto& prompt_text = p.prompt_text;
@@ -2501,10 +2583,22 @@ struct Server::Impl final : core::EventSink {
         }
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
-      const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
-      sp.constraint = constraint_for(s, raw_choice, chat && thinking ? think_end : -1, cerr);
-      if (!sp.constraint)
-        return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : "response_format"});
+      const int32_t after = chat && thinking ? think_end : -1;
+      if (xg.on) {
+        sp.constraint = constraint_xg(xg.kind, xg.source, after, cerr);
+        if (!sp.constraint) return send_error({400, "structured output: " + cerr, "BadRequestError", xg.param});
+      } else {
+        const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
+        sp.constraint = constraint_for(s, raw_choice, after, cerr);
+        // A schema the native grammar cannot express (pattern, if/then/else, ...): xgrammar, when it is built in.
+        if (!sp.constraint && !raw_choice && text::xgrammar_available()) {
+          std::string xerr;
+          sp.constraint = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, xerr);
+          if (!sp.constraint) cerr += " (xgrammar: " + xerr + ")";
+        }
+        if (!sp.constraint)
+          return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : "response_format"});
+      }
     }
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;
