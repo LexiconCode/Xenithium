@@ -96,7 +96,7 @@ inline int i4_enc(float v, float inv) {
 // ring_from: rows >= it write the raw index key into the ring (decode: 0; many rows: none, see ring_tail).
 template <QsaKv KV, bool TREE>
 sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const SegW &sw,
-                 const QsaScratch &sc, int ring_from = 0) {
+                 const QsaScratch &sc, int ring_from = 0, const bf16 *rope_rows = nullptr) {
   const int hq = s.hq(), aq = s.attn_hq(), hkv = s.hkv(), units = aq + hkv + 1, ldy = w.qkv.n, ldi = w.idx.n, qn = s.q_n();
   const int kvq = qn + s.peer_q_n();  // k's first column
   const int ways = s.kv_ways(), side = s.kv_side(), ptok = s.page_tokens(), tree_row0 = c.tree_row0;
@@ -109,6 +109,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
   const int32_t *pages0 = c.pages, *rec = sw.rec;
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   const bf16 *qnw = w.q_norm, *knw = w.k_norm, *iqw = w.iq_norm, *ikw = w.ik_norm;
+  const bf16 *rrows = rope_rows;  // M-RoPE: the rows' own rope rows (QsaRowsScratch::rope_rows); null = the table
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float, 1> buf(sycl::range<1>(kD), h);
     sycl::local_accessor<float, 1> qd(sycl::range<1>(4), h);  // int8 KV: the K / V reciprocals and scales
@@ -129,7 +130,11 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
       // the segment's rope delta (records: word kSegRope, a YaRN tier's first table row; a bare position word: 0)
       const int rdelta = rstride >= kSegRec ? rec[sr.seg * rstride + kSegRope] : 0;
       const auto grp = it.get_group();
-      auto norm_rope = [&](float v, int L, const bf16 *nw, int rp) {
+      // the rope row of the row's position rp (table: rp + delta), or of launch row rr with M-RoPE rows
+      auto rope_at = [&](int rp, int rr) {
+        return rrows ? rrows + static_cast<ptrdiff_t>(rr) * kQsaRopeRow : rope + static_cast<size_t>(rp + rdelta) * kQsaRopeRow;
+      };
+      auto norm_rope = [&](float v, int L, const bf16 *nw, const bf16 *rrow) {
         const float ss = sycl::reduce_over_group(grp, d < L ? v * v : 0.f, sycl::plus<float>());
         const float wv = d < L ? static_cast<float>(nw[d]) : 0.f;
         const float n = bfr(v * sycl::rsqrt(ss / static_cast<float>(L) + eps) * (1.f + wv));
@@ -139,9 +144,8 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
         float o = n;
         if (d < kQsaRot) {
           const int i = d & 31;
-          const size_t row = static_cast<size_t>(rp + rdelta) * kQsaRopeRow;
-          const float cs = static_cast<float>(rope[row + i]);
-          const float sn = static_cast<float>(rope[row + 32 + i]);
+          const float cs = static_cast<float>(rrow[i]);
+          const float sn = static_cast<float>(rrow[32 + i]);
           o = d < 32 ? bfr(n * cs - buf[d + 32] * sn) : bfr(n * cs + buf[d - 32] * sn);
         }
         return o;
@@ -151,7 +155,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
         // (one kv head per card with the split: its own heads are [side hq, side hq + hq) of the kv head's)
         const bool own = ways == 1 || u / hq == side;
         const int col = own ? (u % hq) * 2 * kD : qn + (u % hq) * kD;
-        const float o = norm_rope(bfr(yr[col + d]), kD, qnw, vpos);
+        const float o = norm_rope(bfr(yr[col + d]), kD, qnw, rope_at(vpos, r));
         qo[(static_cast<size_t>(r) * aq + u) * kD + d] = bf16(o);
       } else if (u < aq + hkv) {
         const int kh = u - aq;
@@ -165,7 +169,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
         } else {
           return;  // the partner's position (the whole work-group: no barrier is left behind)
         }
-        const float kn = norm_rope(bfr(yr[kvq + kh * kD + d]), kD, knw, vpos);
+        const float kn = norm_rope(bfr(yr[kvq + kh * kD + d]), kD, knw, rope_at(vpos, r));
         const float vv = bfr(yr[kvq + (hkv + kh) * kD + d]);
         if constexpr (KV != QsaKv::bf16) {
           // The four IEEE divisions (a software sequence, fdiv_rn) once per work-group, each in its own
@@ -220,7 +224,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
       } else {
         const float *yir = yi + static_cast<size_t>(r) * ldi;
         for (int hh = 0; hh < kQsaIdxHeads; ++hh) {
-          const float o = norm_rope(d < kID ? bfr(yir[hh * kID + d]) : 0.f, kID, iqw, vpos);
+          const float o = norm_rope(d < kID ? bfr(yir[hh * kID + d]) : 0.f, kID, iqw, rope_at(vpos, r));
           if (d < kID) iqo[(static_cast<size_t>(r) * kQsaIdxHeads + hh) * kID + d] = bf16(o);
         }
         if (d < kID && r >= ring_from) ring[(p % kQsaRing) * kID + d] = bf16(bfr(yir[kQsaIdxHeads * kID + d]));
@@ -239,7 +243,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
               sum = j == 0 ? v : sum + v;
             }
           }
-          const float o = norm_rope(bfr(sum / static_cast<float>(kQsaCompress)), kID, ikw, b * kQsaCompress);
+          const float o = norm_rope(bfr(sum / static_cast<float>(kQsaCompress)), kID, ikw, rope_at(b * kQsaCompress, rbase + b * kQsaCompress - pos0));
           // the pool's key where a chain puts it: every chain row and a tree's main-chain rows (one per block: their
           // virtual positions differ); a tree row's own key in tkc (its descendants' scores, qsa_kv_move)
           if (d < kID && tr.depth == sr.j) kc[(static_cast<size_t>(pages[b / kQsaPageBlocks]) * kQsaPageBlocks + (b % kQsaPageBlocks)) * kID + d] = bf16(o);
@@ -1363,11 +1367,11 @@ int pf_tiles() {
 // The KV dtype's prep / attention instances (TREE: decode steps with tree segments).
 template <bool TREE = false>
 sycl::event prep_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const SegW &sw,
-                    const QsaScratch &sc, int ring_from = 0) {
+                    const QsaScratch &sc, int ring_from = 0, const bf16 *rope_rows = nullptr) {
   switch (s.kv) {
-    case QsaKv::i8: return prep<QsaKv::i8, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
-    case QsaKv::i8v4: return prep<QsaKv::i8v4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
-    default: return prep<QsaKv::bf16, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
+    case QsaKv::i8: return prep<QsaKv::i8, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
+    case QsaKv::i8v4: return prep<QsaKv::i8v4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
+    default: return prep<QsaKv::bf16, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
   }
 }
 // One KV dtype's instance for a tiling: kQsaPfTiles per work-group (the prefill's; the split by tokens: a row's whole
@@ -1682,7 +1686,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // the chunk is one segment: slice 0's word (a record with word_stride >= kSegRec) names the slot
   const int rec_stride = word_stride >= kSegRec ? word_stride : 0;
   const SegW all{words, rec_stride, 0};
-  e.prep = traced(QsaStage::prep, prep_kv(q, s, m, w, c, rope, all, v, m));
+  e.prep = traced(QsaStage::prep, prep_kv(q, s, m, w, c, rope, all, v, m, rs.rope_rows));
   traced(QsaStage::prep, ring_tail(q, m, w.idx.n, all, rs.yi, c.ring));
   // the batch's scratch: its rows of the per-row buffers, the shared per-batch ones
   auto batch_of = [&](int b) {

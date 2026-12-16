@@ -8,7 +8,8 @@
 //   rope      NeoX halves over the first 64 dims, cos | sin from the host table (bf16 values,
 //             fp32 math, one bf16 rounding); text positions: M-RoPE sections collapse to 1-D. A position p
 //             reads table row p + delta: delta = the segment record's word kSegRope (rows.hpp; a YaRN
-//             tier's first row), 0 with a bare position word
+//             tier's first row), 0 with a bare position word. qsa_rows with QsaRowsScratch::rope_rows: row r ropes
+//             with its own row there instead (image input: per-axis (t, h, w) positions, M-RoPE interleaved)
 //   index     [iq_0..3 | ik] = bf16(x . Widx^T)                               dim 128
 //             iq = bf16(rope(bf16(gemma_rmsnorm(iq))))  (q_layernorm), position p
 //             every 4th token (p % 4 == 3) closes block b = p / 4:
@@ -352,6 +353,11 @@ struct QsaRowsScratch {
   // none ran), then attention for every row.
   int sel_lo = 0, sel_hi = 0;
   const std::function<void(const sycl::event *)> *between = nullptr;
+  // M-RoPE rows (image input): null = every row reads the table at position + kSegRope. Set: bf16 [m][64], row r's
+  // own rope row (cos | sin) for its q, k and index query, composed by the caller from the table's rows at the row's
+  // (t, h, w) positions; a block's compressed key ropes at its first token's row, rope_rows[4b - pos0], so the
+  // pointer is readable from rope_rows[-(pos0 % 4)] (the rows before pos0 that open the call's first block).
+  const qsa_bf16 *rope_rows = nullptr;
   // The split by tokens: as QsaScratch's, for the call's m rows (the attention sends every row's states, then one
   // combine); the mailbox's rows_max >= m.
   float *pend = nullptr;  // [rows_max][hq][kQsaPairWords]

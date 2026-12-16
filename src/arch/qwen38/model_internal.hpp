@@ -82,6 +82,7 @@ struct Model::Card {
     int32_t *ids = nullptr;              // [rows] token ids
     int32_t *words = nullptr;            // [slices][kSegRec]: a segment record per 4-row slice (rows.hpp)
     int32_t *lane_words = nullptr;  // the same per lane, each lane's slices from its own first row
+    bf16 *mrope_rows = nullptr;     // M-RoPE: [Model::kMrLead + rows][64] composed rope rows (set_vision)
     kernels::HcRowsScratch hc;           // the many-row HC mixers' scratch
     kernels::MoeRowsScratch moe;         // the many-row MoE (expert TP only)
     kernels::MoeRowsWire mw;             // its chunk-sized two-card exchange
@@ -244,6 +245,13 @@ struct Model::Mtp {
 // relative to their value at the start, so steps between the parts keep their own sequence.
 struct Model::PfRun {
   std::vector<int32_t> tokens;
+  // M-RoPE (pf_mrope_rows): each row's delta (empty: every row has the slot's), whether the call ropes by its composed
+  // rows (Card::Pf::mrope_rows), and the slot's state after the call (committed with its position)
+  std::vector<int64_t> mr_delta;
+  bool mr_rows = false;
+  int mr_lead = 0;
+  int64_t mr_after = 0;
+  int64_t mr_thw[4][3] = {};
   int m = 0, row_base = 0, slices = 0;
   int32_t next_after = -1;
   std::function<void(int, int)> on_rows;

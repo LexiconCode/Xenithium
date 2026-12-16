@@ -2019,6 +2019,115 @@ bool section(const char *name) {
   return list.find(std::string(",") + name + ",") != std::string::npos;
 }
 
+// M-RoPE rows (QsaRowsScratch::rope_rows, image input): the call's rows rope by their own rows there, a block's
+// compressed key by its first token's, rope_rows[4b - p0] (up to three rows before p0 when p0 % 4 != 0). Rows that
+// are the table's own rows at position + D give, bit for bit, what records with kSegRope D give (D 0: the table path
+// unchanged), whatever the records say: K / V / scales / compressed keys / ring, the o_proj input, out and the next
+// decode step. A sanity check that the shift is seen: D != 0 differs from 0.
+void test_rows_mrope(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M, int D, const char *tag) {
+  Card d = make_card(f, 0, m, 1, kv, 1, false, 0);
+  const auto &s = d.s;
+  const int H = s.hidden, hq = s.hq(), B = k::kQsaRowsBatch, R4 = M + 4;
+  if (p0 + M + D + 4 > kCap) throw std::invalid_argument("test_rows_mrope: past the test table");
+  std::mt19937 rng(9300u + p0 + M);
+  std::uniform_int_distribution<int> xi(-4, 4);
+  std::vector<uint16_t> X(static_cast<size_t>(p0 + M + 8) * H);
+  for (auto &v : X) v = k::bf16_bits(static_cast<float>(xi(rng)));
+  auto dev = [&](size_t bytes) { return d.dev(f, 0, bytes); };
+  k::QsaRowsScratch rs;
+  rs.y = static_cast<float *>(dev(static_cast<size_t>(R4) * d.w.qkv.n * 4));
+  rs.yi = static_cast<float *>(dev(static_cast<size_t>(R4) * d.w.idx.n * 4));
+  rs.attn = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * s.o_k() * 2));
+  rs.partial = static_cast<float *>(dev(static_cast<size_t>(M) * H * 4));
+  rs.q = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * hq * 256 * 2));
+  rs.iq = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * 4 * 128 * 2));
+  rs.nblk = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 4));
+  rs.sel = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 512 * 4));
+  rs.sel_n = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 4));
+  rs.score = static_cast<uint32_t *>(dev(k::qsa_score_words(kCap) / 4 * B * 4));
+  rs.part = static_cast<float *>(dev(k::qsa_part_floats(s) / 4 * B * 4));
+  auto *xc = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));
+  auto *out = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));
+  const int slices = (M + 3) / 4;
+  auto words_of = [&](int delta) {
+    std::vector<int32_t> w(static_cast<size_t>(slices) * k::kSegRec, 0);
+    for (int sl = 0; sl < slices; ++sl) {
+      w[static_cast<size_t>(sl) * k::kSegRec + k::kSegPos] = p0 + 4 * sl;
+      w[static_cast<size_t>(sl) * k::kSegRec + k::kSegRope] = delta;
+    }
+    return up(f, 0, w, d.mem);
+  };
+  int32_t *w0 = words_of(0), *wD = words_of(D);
+  const auto table = k::qsa_rope_table(kCap, 64, 1e7, k::QsaYarn{});
+  const int lead = p0 % 4;
+  auto rows_of_table = [&](int delta) {  // rows [p0 - lead, p0 + M) at position + delta; the pointer at p0's
+    std::vector<uint16_t> h(static_cast<size_t>(lead + M) * k::kQsaRopeRow);
+    for (int j = -lead; j < M; ++j)
+      std::copy_n(table.begin() + static_cast<ptrdiff_t>(p0 + j + delta) * k::kQsaRopeRow, k::kQsaRopeRow,
+                  h.begin() + static_cast<ptrdiff_t>(j + lead) * k::kQsaRopeRow);
+    return reinterpret_cast<const bf16 *>(up(f, 0, h, d.mem)) + static_cast<size_t>(lead) * k::kQsaRopeRow;
+  };
+  const bf16 *r0 = rows_of_table(0), *rD = rows_of_table(D);
+  const size_t P = d.pool_pages;
+  auto poison = [&] {
+    d.q->memset(d.c.k, 0xA5, P * k::qsa_page_kv_bytes(s));
+    d.q->memset(d.c.v, 0xA5, P * k::qsa_page_v_bytes(s));
+    d.q->memset(d.c.ks, 0xA5, P * k::qsa_page_scale_floats(s) * 4);
+    d.q->memset(d.c.vs, 0xA5, P * k::qsa_page_vscale_floats(s) * 4);
+    d.q->memset(d.c.kc, 0xA5, P * k::qsa_page_kc_elems() * 2);
+    d.q->memset(d.c.ring, 0xA5, k::kQsaRing * 128 * 2).wait();
+  };
+  auto rows_x = [&](int p, int n) { return std::vector<uint16_t>(X.begin() + static_cast<size_t>(p) * H, X.begin() + static_cast<size_t>(p + n) * H); };
+  auto step = [&](int pos, int rows) {
+    std::vector<uint16_t> xb(4ull * H, 0);
+    const auto r = rows_x(pos, rows);
+    std::copy(r.begin(), r.end(), xb.begin());
+    run_step(d, Step{pos, rows, 0}, xb, nullptr, 0, 0);
+  };
+  struct Got {
+    std::vector<uint8_t> k, v, kc, ring;
+    std::vector<float> ks, vs, out;
+    std::vector<uint16_t> attn, next;
+    bool operator==(const Got &o) const {
+      return k == o.k && v == o.v && kc == o.kc && ring == o.ring && ks == o.ks && vs == o.vs && out == o.out && attn == o.attn && next == o.next;
+    }
+  };
+  auto path = [&](const int32_t *words, const bf16 *rope_rows) {
+    poison();
+    for (int p = 0; p < p0; p += 4) step(p, std::min(4, p0 - p));  // history (table rows by position)
+    const auto xr = rows_x(p0, M);
+    d.q->memcpy(xc, xr.data(), xr.size() * 2).wait();
+    k::QsaRowsScratch r = rs;
+    r.rope_rows = rope_rows;
+    k::qsa_rows(*d.q, s, M, xc, d.w, d.c, d.rope, words, k::kSegRec, p0, d.sc, r, nullptr, 0, out);
+    d.q->wait_and_throw();
+    Got g;
+    g.attn = rd(*d.q, reinterpret_cast<const uint16_t *>(rs.attn), static_cast<size_t>(M) * s.o_k());
+    g.out = rd16(*d.q, out, static_cast<size_t>(M) * H);
+    g.k = rd(*d.q, d.c.k, P * k::qsa_page_kv_bytes(s));
+    g.v = rd(*d.q, d.c.v, P * k::qsa_page_v_bytes(s));
+    g.ks = rd(*d.q, d.c.ks, P * k::qsa_page_scale_floats(s));
+    g.vs = rd(*d.q, d.c.vs, P * k::qsa_page_vscale_floats(s));
+    g.kc = rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.kc), P * k::qsa_page_kc_elems() * 2);
+    g.ring = rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.ring), k::kQsaRing * 128 * 2);
+    step(p0 + M, 4);  // the next decode step reads what the call left
+    d.q->wait_and_throw();
+    g.next = rd(*d.q, reinterpret_cast<const uint16_t *>(d.out), 4ull * H);
+    return g;
+  };
+  const Got a = path(w0, nullptr), b = path(w0, r0), ad = path(wD, nullptr), c = path(w0, rD), c2 = path(wD, rD);
+  char what[400];
+  std::snprintf(what, sizeof what, "%s %s KV, qsa_rows %d rows at %d, M-RoPE rows = the table's rows (lead %d): bit-identical to the table path", tag,
+                kv_name(kv), M, p0, lead);
+  expect(b == a, what);
+  std::snprintf(what, sizeof what, "%s %s KV, qsa_rows %d rows at %d, M-RoPE rows = the table at position + %d: bit-identical to kSegRope %d (records 0 or %d)",
+                tag, kv_name(kv), M, p0, D, D, D);
+  expect(c == ad && c2 == ad, what);
+  std::snprintf(what, sizeof what, "%s %s KV, qsa_rows %d rows at %d: kSegRope %d changes the bits (the shift is seen)", tag, kv_name(kv), M, p0, D);
+  expect(!(ad == a), what);
+  free_card(f, d);
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
@@ -2102,6 +2211,14 @@ int main() {
         const Model im8 = make_int_model(2048, 33, 16);
         test_rows(f, im8, k::QsaKv::i8, 6, 37, "group 8, integer data,");
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im8, kv, 2000, 300, "group 8, integer data,");
+      }
+      if (section("g8-mrope")) {  // M-RoPE rows at block-aligned and unaligned starts, short and long calls
+        const Model im8 = make_int_model(2048, 33, 16);
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) {
+          test_rows_mrope(f, im8, kv, 2000, 300, 37, "group 8, integer data,");
+          test_rows_mrope(f, im8, kv, 2002, 301, -41, "group 8, integer data,");
+          test_rows_mrope(f, im8, kv, 7, 3, 5, "group 8, integer data,");
+        }
       }
     }
   } catch (const std::exception &e) {

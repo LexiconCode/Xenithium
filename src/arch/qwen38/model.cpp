@@ -347,6 +347,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (static_cast<int64_t>(rope_h.size() / k::kQsaRopeRow) != dims.rope_rows)
     throw std::logic_error("qwen38 model: the rope table holds " + std::to_string(rope_h.size() / k::kQsaRopeRow) + " rows, rope_table_rows " +
                            std::to_string(dims.rope_rows));
+  rope_rows_ = static_cast<int64_t>(rope_h.size() / k::kQsaRopeRow);
   tier_base_.push_back(0);
   tier_limit_.push_back(cap_);
   tier_factor_.push_back(yarn.factor);
@@ -473,6 +474,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     {
       const PrefillBytes pz = prefill_bytes(cfg_, opt, dims, c);
       const int R = pz.rows;
+      pf_rows_ = R;
       for (int i = 0; i < PrefillBytes::kStateBuffers; ++i) {
         K.pf.res[i] = static_cast<bf16 *>(dev(pz.res));
         K.pf.lora[i] = static_cast<float *>(dev(pz.lora));
@@ -1690,7 +1692,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     const Seq &sq = seqs_[static_cast<size_t>(segs[static_cast<size_t>(i)].slot)];
     int32_t *w = seg_words_ + i * k::kSegRec;
     w[k::kSegPos] = static_cast<int32_t>(sq.pos);
-    w[k::kSegRope] = static_cast<int32_t>(sq.rope_delta);  // its YaRN tier's table rows (qsa.hpp)
+    w[k::kSegRope] = seg_rope(sq);  // its YaRN tier's table rows + its M-RoPE delta (qsa.hpp)
     w[k::kSegAccept] = sq.last_rows;
     amax = std::max(amax, sq.last_rows);
     w[k::kSegParity] = sq.gdn_par;

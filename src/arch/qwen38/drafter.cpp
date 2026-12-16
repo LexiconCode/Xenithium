@@ -509,7 +509,7 @@ void Model::mtp_pass(int pass, int rows, const std::vector<const bf16 *> &hidden
     if (slot < 0 || slot >= slots() || pos < 0 || pos + nr > cap_) throw std::invalid_argument("qwen38 mtp: slot / position out of range");
     kv_need(slot, pos + nr);  // the drafter KV rows this pass writes (shared pages with the target's)
     w[i * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos);
-    w[i * k::kSegRec + k::kSegRope] = static_cast<int32_t>(seqs_[static_cast<size_t>(slot)].rope_delta);  // its YaRN tier
+    w[i * k::kSegRec + k::kSegRope] = seg_rope(seqs_[static_cast<size_t>(slot)]);  // its YaRN tier + M-RoPE delta
     w[i * k::kSegRec + k::kSegSlot] = slot;
     need = std::max(need, pos + nr);
   }
@@ -735,6 +735,7 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
     k::hc_mixer_rows(q, hs_.shape, m, d, nullptr, X.attn, K.pf.hc, K.pf.xa);
     k::QsaRowsScratch qrs = K.pf.qsa;
     qrs.pair_parity = pf_kv_parity_;
+    if (pf_run_ && pf_run_->mr_rows) qrs.rope_rows = K.pf.mrope_rows + static_cast<size_t>(kMrLead) * k::kQsaRopeRow;  // the call's M-RoPE rows
     k::qsa_rows(q, mtp_shape(qs_, opt_.mtp_kv, c), m, K.pf.xa, X.qw, X.qc, K.rope, K.pf.words, k::kSegRec, pos0, K.qsc, qrs, wire_of(K.pf.pw), pf_pair_parity_,
                 K.pf.ya);
   }
