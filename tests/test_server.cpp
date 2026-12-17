@@ -5338,11 +5338,11 @@ void test_context_error(const std::string &tokdir) {
   r.th.join();
 }
 
-void test_prefix_mark(const std::string &tokdir) {
+void test_prefix_mark(const std::string &tokdir, const char *format = "qwen38") {
   text::Tokenizer tok;
   std::string err;
   if (!tok.load(tokdir, err)) return;
-  const auto chat = text::open_chat_format("qwen38");
+  const auto chat = text::open_chat_format(format);
   core::StubConfig sc;
   sc.model.name = "test-model";
   sc.model.max_model_len = 4096;
@@ -5378,7 +5378,18 @@ void test_prefix_mark(const std::string &tokdir) {
         if (pr[i] == ims0) return static_cast<int32_t>(i);
       return int32_t{-1};
     };
-    const int32_t want_h = got.size() == 3 ? second(got[0].first) : -2, want_d = got.size() == 3 ? second(got[2].first) : -2;
+    // the first header that is not a system turn (the template may render more than one system turn first)
+    auto first_other = [&](const std::vector<int32_t> &pr) {
+      for (size_t i = 1; i < pr.size(); ++i)
+        if (pr[i] == ims0) {
+          std::string role;
+          for (size_t k = i + 1; k < pr.size() && k < i + 9 && role.size() < 6; ++k) tok.decode_piece(pr[k], role, false);
+          if (role.rfind("system", 0) != 0) return static_cast<int32_t>(i);
+        }
+      return int32_t{-1};
+    };
+    (void)second;
+    const int32_t want_h = got.size() == 3 ? first_other(got[0].first) : -2, want_d = got.size() == 3 ? first_other(got[2].first) : -2;
     expect(st3 == 200 && heads.size() == 3 && want_h > 0 && heads[0] == want_h && heads[1] == -1 && want_d > 0 && heads[2] == want_d,
            "server: a chat request's head mark is where its system block ends (" + std::to_string(heads.empty() ? -2 : heads[0]) + " of " +
                std::to_string(want_h) + "; the template's own system block " + std::to_string(heads.size() > 2 ? heads[2] : -9) + " of " +
@@ -7859,6 +7870,7 @@ int main() {
   test_constraint(dir);
   test_server(dir);
   test_prefix_mark(dir);
+  test_prefix_mark(dir, "qwen4");
   test_context_error(dir);
   test_images(dir);
   test_media_lane(dir);
