@@ -2,6 +2,8 @@
 #include "xenithium/text/xgrammar_constraint.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <atomic>
 #include <exception>
 #include <string_view>
 
@@ -173,6 +175,22 @@ json::Value structural_tag_format(const json::Value &in) {
   return out;
 }
 
+// An xgrammar call that throws (an internal check, an allocation) runs on the engine's step threads, where an
+// exception ends the process. Each call is caught here instead: the request's constraint stops constraining (failed_,
+// as after a rejected token) and the server keeps serving everyone else. Reported once per process.
+namespace {
+void xg_failed(const char* where, const char* what) {
+  static std::atomic<bool> told{false};
+  if (!told.exchange(true)) std::fprintf(stderr, "structured output: xgrammar %s failed (%s); that request continues unconstrained\n", where, what);
+}
+// a request whose matcher could not be made: nothing masked
+class FreeConstraint final : public core::TokenConstraint {
+ public:
+  const uint64_t* allowed() override { return nullptr; }
+  void accept(int32_t) override {}
+};
+}  // namespace
+
 class XgConstraint final : public core::TokenConstraint {
  public:
   XgConstraint(const xgrammar::CompiledGrammar &g, int64_t vocab, int32_t start_after)
@@ -189,7 +207,13 @@ class XgConstraint final : public core::TokenConstraint {
     t.ndim = 1;
     t.dtype = DLDataType{kDLInt, 32, 1};
     t.shape = &words_;
-    last_ = m_.FillNextTokenBitmask(&t) ? mask_.data() : nullptr;  // false: nothing masked
+    try {
+      last_ = m_.FillNextTokenBitmask(&t) ? mask_.data() : nullptr;  // false: nothing masked
+    } catch (const std::exception& e) {
+      xg_failed("mask", e.what());
+      failed_ = true;
+      last_ = nullptr;
+    }
     have_ = true;
     return last_;
   }
@@ -197,7 +221,13 @@ class XgConstraint final : public core::TokenConstraint {
   int32_t waiting_for() const override { return wait_; }
 
   std::unique_ptr<core::TokenConstraint> clone() const override {
-    auto c = std::make_unique<XgConstraint>(m_.Fork(), static_cast<int64_t>(mask_.size()) * 64, wait_);
+    std::unique_ptr<XgConstraint> c;
+    try {
+      c = std::make_unique<XgConstraint>(m_.Fork(), static_cast<int64_t>(mask_.size()) * 64, wait_);
+    } catch (const std::exception& e) {
+      xg_failed("fork", e.what());
+      return nullptr;  // the engine selects the rows after without masks
+    }
     c->failed_ = failed_;
     c->words_ = words_;
     return c;
@@ -208,7 +238,14 @@ class XgConstraint final : public core::TokenConstraint {
   void forced(std::vector<int32_t> &out, int max) override {
     out.clear();
     if (wait_ >= 0 || failed_ || max <= 0 || m_.IsTerminated()) return;
-    out = m_.FindJumpForwardTokens();  // greedy tokens of the forced text; the last withheld when a longer token could start there
+    try {
+      out = m_.FindJumpForwardTokens();
+    } catch (const std::exception& e) {
+      xg_failed("jump-forward", e.what());
+      out.clear();
+      return;
+    }
+     // greedy tokens of the forced text; the last withheld when a longer token could start there
     if (static_cast<int>(out.size()) > max) out.resize(static_cast<size_t>(max));
   }
 
@@ -219,7 +256,12 @@ class XgConstraint final : public core::TokenConstraint {
     }
     if (failed_ || m_.IsTerminated()) return;
     have_ = false;
-    if (!m_.AcceptToken(token)) failed_ = true;
+    try {
+      if (!m_.AcceptToken(token)) failed_ = true;
+    } catch (const std::exception& e) {
+      xg_failed("accept", e.what());
+      failed_ = true;
+    }
   }
 
   bool complete() const { return wait_ < 0 && !failed_ && (m_.IsTerminated() || m_.IsCompleted()); }
@@ -237,7 +279,14 @@ class XgConstraint final : public core::TokenConstraint {
 class XgSpec final : public core::ConstraintSpec {
  public:
   XgSpec(xgrammar::CompiledGrammar g, int64_t vocab, int32_t start_after) : g_(std::move(g)), vocab_(vocab), start_after_(start_after) {}
-  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<XgConstraint>(g_, vocab_, start_after_); }
+  std::unique_ptr<core::TokenConstraint> start() const override {
+    try {
+      return std::make_unique<XgConstraint>(g_, vocab_, start_after_);
+    } catch (const std::exception& e) {
+      xg_failed("start", e.what());
+      return std::make_unique<FreeConstraint>();
+    }
+  }
 
  private:
   xgrammar::CompiledGrammar g_;

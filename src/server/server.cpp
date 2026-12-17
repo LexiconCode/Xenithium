@@ -58,7 +58,7 @@ using json::Value;
 
 namespace detail {
 // The request's output constraint told to the model (XEN_CONSTRAINT_IN_PROMPT, or the request's constraint_in_prompt):
-// one system line naming the schema / pattern / grammar / choices, as OpenAI's structured outputs show the model the
+// one line at the end of the last user message naming the schema / pattern / grammar / choices, as OpenAI's structured outputs show the model the
 // schema. Without it the model writes blind and the grammar corrects it token by token (field order, types, formats the
 // prompt never named). Empty: nothing to tell (no constraint, a structural tag).
 std::string constraint_note(const json::Value& schema, bool constrained, bool raw_choice, bool xg_on, int xg_kind, const std::string& xg_source) {
@@ -88,29 +88,36 @@ std::string constraint_note(const json::Value& schema, bool constrained, bool ra
   return "Answer with JSON that matches this JSON schema:\n" + json::dump(schema);
 }
 
-// `messages` with the note added to its system message (a string or text parts), or a new system message first
+// `messages` with the note added to the last user message (a string or text parts): everything before that message
+// renders as without the note, so a conversation's cached prefix survives a constrained turn (the note in the system
+// block changed the prompt from its first token). No user message: the system message, or a new one first.
 json::Value with_constraint_note(const json::Value& messages, const std::string& note) {
   using Value = json::Value;
   Value out = messages;
   if (!out.is_array()) return out;
-  if (!out.arr.empty() && out.arr[0].is_object()) {
-    Value& m = out.arr[0];
-    const std::string* role = m.get_string("role");
-    if (role && (*role == "system" || *role == "developer")) {
-      Value* c = m.get("content");
-      if (c && c->is_string()) {
-        c->str += (c->str.empty() ? "" : "\n\n") + note;
-        return out;
-      }
-      if (c && c->is_array()) {
-        Value part = Value::object();
-        part.set("type", Value::string("text"));
-        part.set("text", Value::string("\n\n" + note));
-        c->push(std::move(part));
-        return out;
-      }
+  auto add = [&](Value& m) {
+    Value* c = m.get("content");
+    if (c && c->is_string()) {
+      c->str += (c->str.empty() ? "" : "\n\n") + note;
+      return true;
     }
-  }
+    if (c && c->is_array()) {
+      Value part = Value::object();
+      part.set("type", Value::string("text"));
+      part.set("text", Value::string("\n\n" + note));
+      c->push(std::move(part));
+      return true;
+    }
+    return false;
+  };
+  for (size_t i = out.arr.size(); i-- > 0;)
+    if (out.arr[i].is_object())
+      if (const std::string* role = out.arr[i].get_string("role"); role && *role == "user") {
+        if (add(out.arr[i])) return out;
+        break;
+      }
+  if (!out.arr.empty() && out.arr[0].is_object())
+    if (const std::string* role = out.arr[0].get_string("role"); role && (*role == "system" || *role == "developer") && add(out.arr[0])) return out;
   Value sys = Value::object();
   sys.set("role", Value::string("system"));
   sys.set("content", Value::string(note));

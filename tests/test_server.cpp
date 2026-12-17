@@ -1919,14 +1919,18 @@ void test_constraint_note() {
          "constraint note: nothing for a structural tag or no constraint");
   json::parse(R"([{"role":"user","content":"hi"}])", msgs);
   json::Value a = with_constraint_note(msgs, "NOTE");
-  expect(a.arr.size() == 2 && *a.arr[0].get_string("role") == "system" && *a.arr[0].get_string("content") == "NOTE",
-         "constraint note: a new system message first");
-  json::parse(R"([{"role":"system","content":"Be brief."},{"role":"user","content":"hi"}])", msgs);
+  expect(a.arr.size() == 1 && *a.arr[0].get_string("content") == "hi\n\nNOTE", "constraint note: appended to the user message");
+  json::parse(R"([{"role":"system","content":"Be brief."},{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}])", msgs);
   json::Value b = with_constraint_note(msgs, "NOTE");
-  expect(b.arr.size() == 2 && *b.arr[0].get_string("content") == "Be brief.\n\nNOTE", "constraint note: appended to the system message");
-  json::parse(R"([{"role":"system","content":[{"type":"text","text":"Be brief."}]},{"role":"user","content":"hi"}])", msgs);
+  expect(b.arr.size() == 4 && *b.arr[0].get_string("content") == "Be brief." && *b.arr[1].get_string("content") == "a" &&
+             *b.arr[3].get_string("content") == "c\n\nNOTE",
+         "constraint note: only the last user message changes (the system block and earlier turns render as before)");
+  json::parse(R"([{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"x"}}]}])", msgs);
   json::Value c = with_constraint_note(msgs, "NOTE");
-  expect(c.arr[0].get("content")->arr.size() == 2, "constraint note: a text part added to a system message of parts");
+  expect(c.arr[0].get("content")->arr.size() == 3, "constraint note: a text part added to a user message of parts");
+  json::parse(R"([{"role":"system","content":"Be brief."}])", msgs);
+  json::Value d = with_constraint_note(msgs, "NOTE");
+  expect(d.arr.size() == 1 && *d.arr[0].get_string("content") == "Be brief.\n\nNOTE", "constraint note: no user message: the system message");
 }
 
 void test_jump_forward() {
