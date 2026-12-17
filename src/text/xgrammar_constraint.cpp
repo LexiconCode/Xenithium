@@ -192,6 +192,15 @@ class XgConstraint final : public core::TokenConstraint {
 
   int32_t waiting_for() const override { return wait_; }
 
+  std::unique_ptr<core::TokenConstraint> clone() const override {
+    auto c = std::make_unique<XgConstraint>(m_.Fork(), static_cast<int64_t>(mask_.size()) * 64, wait_);
+    c->failed_ = failed_;
+    c->words_ = words_;
+    return c;
+  }
+  XgConstraint(xgrammar::GrammarMatcher m, int64_t vocab64, int32_t wait)
+      : m_(std::move(m)), wait_(wait), mask_(static_cast<size_t>(vocab64 / 64), 0), words_(0) {}
+
   void forced(std::vector<int32_t> &out, int max) override {
     out.clear();
     if (wait_ >= 0 || failed_ || max <= 0 || m_.IsTerminated()) return;

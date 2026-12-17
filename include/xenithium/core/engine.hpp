@@ -45,6 +45,9 @@ class TokenConstraint {
     (void)max;
     out.clear();
   }
+  // An independent copy of the state (the engine steps it along a step's drafts for their rows' masks); null = the
+  // constraint cannot copy itself (those rows are then selected without their masks).
+  virtual std::unique_ptr<TokenConstraint> clone() const { return nullptr; }
 };
 
 // Immutable and shared by every request that uses it (the server caches compiled grammars).

@@ -4434,11 +4434,11 @@ void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector
   for (auto &e : cp) e.wait_and_throw();
 }
 
-int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks) {
   if (rows < 1 || rows > head_->rows()) throw std::invalid_argument("model logits_cands: rows 1..rows_cap");
   std::vector<const float *> lg;
   for (size_t c = 0; c < cards_.size(); ++c) lg.push_back(head_->card(static_cast<int>(c)).logits);
-  return cands_->run(lg, rows, T, ids, vals);
+  return cands_->run(lg, rows, T, ids, vals, masks, config().vocab);
 }
 
 std::vector<uint16_t> Model::residual(int card, int rows) {

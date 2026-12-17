@@ -460,6 +460,38 @@ void test_head_two_stage(xenithium::Device &dev) {
         }
       }
       if (16 * 8 <= NT) expect(rounded_differs, "head_cand_tiles: the rounding-tie row orders differently from the fp32 keys (the test sees the rounding)");
+      // masked: per row and tile 16 bits; rows dense / sparse / one column / no tile allowed / all (0xffff), the
+      // selection by the best allowed value == head_cand_ref with the mask
+      {
+        const int ML = n / 16;
+        std::vector<uint16_t> mk(static_cast<size_t>(R) * ML);
+        uint64_t h = 7;
+        for (int r = 0; r < R; ++r)
+          for (int t = 0; t < ML; ++t) {
+            h = h * 6364136223846793005ull + 1442695040888963407ull;
+            const uint16_t x = static_cast<uint16_t>(h >> 40);
+            const int kind = r % 5;
+            mk[static_cast<size_t>(r) * ML + t] = kind == 0 ? x : kind == 1 ? ((h >> 20) % 50 == 0 ? x : 0) : kind == 2 ? (t == (r * 37) % ML ? 4 : 0)
+                                                 : kind == 3 ? 0 : 0xffff;
+          }
+        auto *dm = dev.alloc<uint16_t>(mk.size(), xenithium::l0::MemKind::Device);
+        q.memcpy(dm, mk.data(), mk.size() * 2).wait();
+        for (const int T : {1, 20, 32}) {
+          if (16 * T > NT) continue;
+          for (const int rows : {1, 5, 8}) {
+            kernels::head_cand_tiles(q, dl, n, rows, n, T, scr, dt, dv, nullptr, dm, ML).wait_and_throw();
+            const int PT = P * T;
+            std::vector<int32_t> got(static_cast<size_t>(rows) * PT), want(got.size());
+            q.memcpy(got.data(), dt, got.size() * 4).wait();
+            for (int r = 0; r < rows; ++r)
+              kernels::head_cand_ref(lc.data() + static_cast<size_t>(r) * n, n, T, want.data() + static_cast<size_t>(r) * PT, mk.data() + static_cast<size_t>(r) * ML);
+            char what[128];
+            std::snprintf(what, sizeof what, "head_cand_tiles masked n=%d T=%d rows=%d == head_cand_ref with the mask", n, T, rows);
+            expect(got == want, what);
+          }
+        }
+        dev.release(dm);
+      }
       dev.release(dv);
     }
     dev.release(dl);

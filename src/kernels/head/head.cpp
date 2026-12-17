@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -245,7 +246,7 @@ inline uint32_t tile_key_bf16(float v) {
 // One part of a row: columns [0, n) of logits (stride ld), its top T tiles at tiles[r * ostr + i] as tile + tbase.
 template <bool BF16>
 sycl::event select_part(sycl::queue &q, const float *logits, int ld, int rows, int n, int T, void *scratch, int32_t *tiles, int ostr, int tbase,
-                        sycl::event *max_event) {
+                        sycl::event *max_event, const uint16_t *mask, int mld) {
   const int NT = n / kHsTile, NS = (NT + kHsSuper - 1) / kHsSuper;
   if (rows < 1 || rows > kPickMaxRows || n % kHsTile || ld < n || T < 1 || T > kHeadTilesMax || NS > kHsNP * 16 || NS < T)
     throw std::invalid_argument("head_select_tiles: shape");
@@ -259,10 +260,25 @@ sycl::event select_part(sycl::queue &q, const float *logits, int ld, int rows, i
     uint32_t key = 0;
     if (t < static_cast<size_t>(NT)) {
       const sycl::float4 *p = reinterpret_cast<const sycl::float4 *>(logits + r * ld + t * kHsTile);
-      const sycl::float4 m = sycl::fmax(sycl::fmax(p[0], p[1]), sycl::fmax(p[2], p[3]));
-      const float mx = sycl::fmax(sycl::fmax(m.x(), m.y()), sycl::fmax(m.z(), m.w()));
-      if constexpr (BF16) key = tile_key_bf16(mx);
-      else key = float_key(mx);
+      const uint32_t mb = mask ? static_cast<uint32_t>(mask[r * static_cast<size_t>(mld) + t]) : 0xffffu;
+      if (mb == 0xffffu) {
+        const sycl::float4 m = sycl::fmax(sycl::fmax(p[0], p[1]), sycl::fmax(p[2], p[3]));
+        const float mx = sycl::fmax(sycl::fmax(m.x(), m.y()), sycl::fmax(m.z(), m.w()));
+        if constexpr (BF16) key = tile_key_bf16(mx);
+        else key = float_key(mx);
+      } else if (mb != 0) {  // the best allowed column (a tile with none: no key)
+        float mx = -INFINITY;
+#pragma unroll
+        for (int q4 = 0; q4 < 4; ++q4) {
+          const sycl::float4 v = p[q4];
+          if (mb >> (q4 * 4 + 0) & 1) mx = sycl::fmax(mx, v.x());
+          if (mb >> (q4 * 4 + 1) & 1) mx = sycl::fmax(mx, v.y());
+          if (mb >> (q4 * 4 + 2) & 1) mx = sycl::fmax(mx, v.z());
+          if (mb >> (q4 * 4 + 3) & 1) mx = sycl::fmax(mx, v.w());
+        }
+        if constexpr (BF16) key = tile_key_bf16(mx);
+        else key = float_key(mx);
+      }
       keys[r * NT + t] = key;
     }
     const auto sg = it.get_sub_group();
@@ -297,12 +313,12 @@ sycl::event select_part(sycl::queue &q, const float *logits, int ld, int rows, i
 // its own top T: the row's list is the parts' lists one after the other (P x T tiles, ascending).
 template <bool BF16>
 sycl::event select_tiles(sycl::queue &q, const float *logits, int ld, int rows, int n, int T, void *scratch, int32_t *tiles,
-                         sycl::event *max_event) {
+                         sycl::event *max_event, const uint16_t *mask = nullptr, int mld = 0) {
   const int P = head_select_parts(n), w = n / P;
   sycl::event e;
   for (int p = 0; p < P; ++p)  // one scratch: the parts run in order on the queue
     e = select_part<BF16>(q, logits + static_cast<size_t>(p) * w, ld, rows, w, T, scratch, tiles + static_cast<size_t>(p) * T, P * T, p * (w / kHsTile),
-                          p == 0 ? max_event : nullptr);
+                          p == 0 ? max_event : nullptr, mask ? mask + static_cast<size_t>(p) * (w / kHsTile) : nullptr, mld);
   return e;
 }
 
@@ -324,8 +340,9 @@ sycl::event head_select_tiles(sycl::queue &q, const float *logits, int ld, int r
 }
 
 sycl::event head_cand_tiles(sycl::queue &q, const float *logits, int ld, int rows, int n, int T, void *scratch, int32_t *tiles, float *vals,
-                            sycl::event *select_event) {
-  const sycl::event se = select_tiles<true>(q, logits, ld, rows, n, T, scratch, tiles, nullptr);
+                            sycl::event *select_event, const uint16_t *mask, int mask_ld) {
+  if (mask && (mask_ld < n / kHsTile)) throw std::invalid_argument("head_cand_tiles: mask_ld");
+  const sycl::event se = select_tiles<true>(q, logits, ld, rows, n, T, scratch, tiles, nullptr, mask, mask_ld);
   if (select_event) *select_event = se;
   const int PT = head_select_parts(n) * T;  // tiles per row
   const size_t total = static_cast<size_t>(rows) * PT * kHsTile;
@@ -355,14 +372,20 @@ void head_select_ref(const float *row, int n, int T, int32_t *tiles) {
   }
 }
 
-void head_cand_ref(const float *row, int n, int T, int32_t *tiles) {
+void head_cand_ref(const float *row, int n, int T, int32_t *tiles, const uint16_t *mask) {
   const int P = head_select_parts(n), w = n / P, NT = w / kHsTile;
   for (int p = 0; p < P; ++p) {  // each part its own top T (head_select_parts), its tiles at p x T
     const float *pr = row + static_cast<size_t>(p) * w;
     std::vector<std::pair<uint32_t, int>> km(static_cast<size_t>(NT));
     for (int t = 0; t < NT; ++t) {
-      float m = pr[t * kHsTile];
-      for (int j = 1; j < kHsTile; ++j) m = std::fmax(m, pr[t * kHsTile + j]);
+      const uint32_t mb = mask ? mask[static_cast<size_t>(p) * NT + t] : 0xffffu;
+      if (mb == 0) {  // nothing allowed: no key
+        km[static_cast<size_t>(t)] = {0u, t};
+        continue;
+      }
+      float m = -std::numeric_limits<float>::infinity();
+      for (int j = 0; j < kHsTile; ++j)
+        if ((mb >> j) & 1) m = std::fmax(m, pr[t * kHsTile + j]);
       const head_bf16 h(m);
       uint16_t b;
       std::memcpy(&b, &h, 2);

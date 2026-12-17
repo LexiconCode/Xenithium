@@ -31,7 +31,11 @@ class HeadCands {
   // logits[c]: card c's device rows [rows][vpc] (stride vpc). Submits on each card's compute queue (after the step that
   // wrote them), waits, and fills ids / vals [rows][n] with n = cards x P x T x 16 per row (global ids, bf16-rounded values;
   // card 0's tiles first, ascending; P = kernels::head_select_parts(vpc): 1 under TP2, 2 for TP1's whole vocabulary). Returns n.
-  int run(const std::vector<const float *> &logits, int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  // masks (optional): per row the allowed tokens (bit t of word t / 64 over `vocab` tokens; null row = no mask): each
+  // card selects that row's tiles by their best allowed value (kernels::head_cand_tiles' mask), so the row's allowed
+  // candidates decide it on the host (core::BatchEngine::masked_cands, selected).
+  int run(const std::vector<const float *> &logits, int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals,
+          const uint64_t *const *masks = nullptr, int64_t vocab = 0);
 
  private:
   Fabric &fab_;
@@ -41,6 +45,8 @@ class HeadCands {
   std::vector<float *> vals_;
   int32_t *host_tiles_ = nullptr;  // pinned [cards][rows][kHeadTilesMax]
   float *host_vals_ = nullptr;     // pinned [cards][rows][kHeadTilesMax][16]
+  std::vector<uint16_t *> masks_;  // per card [rows][vpc / 16]: each tile's allowed columns
+  uint16_t *host_masks_ = nullptr;  // pinned [cards][rows][vpc / 16]
 };
 
 }  // namespace xenithium::arch

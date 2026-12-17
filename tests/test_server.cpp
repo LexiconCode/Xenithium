@@ -558,6 +558,9 @@ class LoopHold {
 
 // Every slot holds the tokens it was fed; the pick of a row is a hash of the slot's whole history,
 // so any mix-up of slots, positions or fed tokens changes the output. Logits put 8 on the pick.
+// The fake models serve masked candidate selection (StepModel::logits_cands_masked): the engine tests run both ways.
+static bool g_mask_sel = false;
+
 class FakeModel final : public core::StepModel {
  public:
   FakeModel(int slots, int64_t cap, int chunk, int vocab) : hist_(static_cast<size_t>(slots)), begun_(static_cast<size_t>(slots)), cap_(cap), chunk_(chunk), vocab_(vocab) {}
@@ -1104,7 +1107,16 @@ class FakeModel final : public core::StepModel {
   int cand_T = 0, cand_calls = 0;
   int cand_tiles() const override { return cand_T; }
   int cand_cards() const override { return cand_T > 0 ? 2 : 0; }  // the two halves
-  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override {
+  // mask_sel: serves logits_cands_masked like the cards: tiles by their best allowed value, none allowed = last
+  bool mask_sel = g_mask_sel;
+  int masked_calls = 0;
+  bool cand_masks() const override { return mask_sel && cand_T > 0; }
+  int logits_cands_masked(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks) override {
+    ++masked_calls;
+    return cands_impl(rows, T, ids, vals, masks);
+  }
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override { return cands_impl(rows, T, ids, vals, nullptr); }
+  int cands_impl(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks) {
     ++cand_calls;
     if (T < 1 || T > cand_T || vocab_ % 32) ++errors;
     const int half = vocab_ / 2, nt = half / 16, n = 2 * T * 16;
@@ -1116,12 +1128,25 @@ class FakeModel final : public core::StepModel {
       size_t o = static_cast<size_t>(r) * n;
       for (int c = 0; c < 2; ++c) {
         std::vector<std::pair<float, int>> tm;
+        std::vector<uint8_t> none;  // a tile without an allowed token (masked rows): after every other
+        const uint64_t *mk = masks ? masks[r] : nullptr;
         for (int t = 0; t < nt; ++t) {
           float m = -std::numeric_limits<float>::infinity();
-          for (int j = 0; j < 16; ++j) m = std::max(m, row[static_cast<size_t>(c * half + t * 16 + j)]);
+          bool any = !mk;
+          for (int j = 0; j < 16; ++j) {
+            const int id = c * half + t * 16 + j;
+            if (mk && !((mk[id >> 6] >> (id & 63)) & 1)) continue;
+            any = true;
+            m = std::max(m, row[static_cast<size_t>(id)]);
+          }
           tm.push_back({m, t});
+          none.push_back(!any);
         }
-        std::stable_sort(tm.begin(), tm.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+        std::stable_sort(tm.begin(), tm.end(), [&](const auto &a, const auto &b) {
+          const bool na = none[static_cast<size_t>(a.second)], nb = none[static_cast<size_t>(b.second)];
+          if (na != nb) return nb;
+          return a.first > b.first;
+        });
         std::vector<int> sel;
         for (int i = 0; i < T; ++i) sel.push_back(tm[static_cast<size_t>(i)].second);
         std::sort(sel.begin(), sel.end());
@@ -1541,6 +1566,7 @@ class HashMask final : public core::TokenConstraint {
     h_ = util_mix(h_ ^ static_cast<uint64_t>(t + 1));
   }
   int32_t waiting_for() const override { return wait_; }
+  std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<HashMask>(*this); }
   static uint64_t util_mix(uint64_t x) {
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdull;
@@ -1565,19 +1591,31 @@ struct HashMaskSpec final : core::ConstraintSpec {
 };
 
 // The candidate rows of a full row as the fake model's halves (FakeModel::logits_cands), for the sampler-level check.
-int cands_of(const std::vector<float> &row, int V, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+int cands_of(const std::vector<float> &row, int V, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *mk = nullptr) {
   const int half = V / 2, nt = half / 16, n = 2 * T * 16;
   ids.assign(static_cast<size_t>(n), 0);
   vals.assign(ids.size(), 0.0f);
   size_t o = 0;
   for (int c = 0; c < 2; ++c) {
     std::vector<std::pair<float, int>> tm;
+    std::vector<uint8_t> none;
     for (int t = 0; t < nt; ++t) {
       float m = -std::numeric_limits<float>::infinity();
-      for (int j = 0; j < 16; ++j) m = std::max(m, row[static_cast<size_t>(c * half + t * 16 + j)]);
+      bool any = !mk;
+      for (int j = 0; j < 16; ++j) {
+        const int id = c * half + t * 16 + j;
+        if (mk && !((mk[id >> 6] >> (id & 63)) & 1)) continue;
+        any = true;
+        m = std::max(m, row[static_cast<size_t>(id)]);
+      }
       tm.push_back({m, t});
+      none.push_back(!any);
     }
-    std::stable_sort(tm.begin(), tm.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    std::stable_sort(tm.begin(), tm.end(), [&](const auto &a, const auto &b) {
+      const bool na = none[static_cast<size_t>(a.second)], nb = none[static_cast<size_t>(b.second)];
+      if (na != nb) return nb;
+      return a.first > b.first;
+    });
     std::vector<int> sel;
     for (int i = 0; i < T; ++i) sel.push_back(tm[static_cast<size_t>(i)].second);
     std::sort(sel.begin(), sel.end());
@@ -1598,7 +1636,7 @@ void test_masked_cands() {
   const int V = 4096, T = 32;
   {
     std::mt19937_64 rng(42);
-    int exact = 0, total = 0, wrong = 0;
+    int exact = 0, total = 0, wrong = 0, exact_sel = 0;
     std::string first;
     std::vector<float> row(static_cast<size_t>(V));
     std::vector<int32_t> ids, fid;
@@ -1631,9 +1669,26 @@ void test_masked_cands() {
       p.seed = static_cast<uint64_t>(it);
       core::Sampler full(p, {1, 2, 3}), cand(p, {1, 2, 3});
       if (!cand.cands_ok_masked(T)) continue;
-      const int n = cands_of(row, V, T, ids, vals);
       const int need = cand.greedy_pick() ? 1 : p.top_k;
       ++total;
+      {  // the tiles selected under the mask (the cards' logits_cands_masked)
+        core::Sampler full2(p, {1, 2, 3}), cand2(p, {1, 2, 3});
+        // as the engine (step_masks): an all-zero mask is no mask, selected without it
+        const bool zero = std::all_of(mask.begin(), mask.end(), [](uint64_t w) { return w == 0; });
+        const int n2 = cands_of(row, V, T, ids, vals, zero ? nullptr : mask.data());
+        if (core::BatchEngine::masked_cands(mask.data(), V, ids.data(), vals.data(), n2, T, 2, need, fid, fval, !zero)) {
+          const int32_t a = full2.sample(row.data(), V, nullptr, 0, mask.data());
+          const int32_t b = cand2.sample_cands(fid.data(), fval.data(), static_cast<int>(fid.size()));
+          if (b >= 0) {
+            ++exact_sel;
+            if (a != b) {
+              ++wrong;
+              if (first.empty()) first = "selected: row " + std::to_string(it) + " mask " + std::to_string(mk) + " settings " + std::to_string(sk) + ": full " + std::to_string(a) + " cands " + std::to_string(b);
+            }
+          }
+        }
+      }
+      const int n = cands_of(row, V, T, ids, vals);
       if (!core::BatchEngine::masked_cands(mask.data(), V, ids.data(), vals.data(), n, T, 2, need, fid, fval)) continue;
       const int32_t a = full.sample(row.data(), V, nullptr, 0, mask.data());
       const int32_t b = cand.sample_cands(fid.data(), fval.data(), static_cast<int>(fid.size()));
@@ -1644,8 +1699,9 @@ void test_masked_cands() {
         if (first.empty()) first = "row " + std::to_string(it) + " mask " + std::to_string(mk) + " settings " + std::to_string(sk) + ": full " + std::to_string(a) + " cands " + std::to_string(b);
       }
     }
-    expect(wrong == 0 && exact > total / 5, "masked cands: every draw called exact == the masked full row's (" + std::to_string(exact) + " exact of " +
-                                                std::to_string(total) + " rows, " + std::to_string(wrong) + " differ)" + (first.empty() ? "" : ": " + first));
+    expect(wrong == 0 && exact > total / 5 && exact_sel > exact,
+           "masked cands: every draw called exact == the masked full row's (" + std::to_string(exact) + " exact of " + std::to_string(total) +
+               " rows; tiles selected under the mask: " + std::to_string(exact_sel) + " exact; " + std::to_string(wrong) + " differ)" + (first.empty() ? "" : ": " + first));
   }
   struct Cfg {
     float t, top_p, min_p;
@@ -1782,9 +1838,14 @@ void test_cand_fallback() {
     out[v] = c.toks;
     calls[v] = fm.cand_calls, full[v] = fm.logits_calls;
   }
-  expect(out[0].size() == 1 && out[0] == out[1] && calls[1] > 0 && calls[1] * 5 < full[1],
-         "masked cands: a request its candidates cannot decide reads full rows (== full rows; " + std::to_string(calls[1]) + " candidate fetches, " +
-             std::to_string(full[1]) + " full-row fetches, " + std::to_string(full[0]) + " without candidates)");
+  if (!g_mask_sel)
+    expect(out[0].size() == 1 && out[0] == out[1] && calls[1] > 0 && calls[1] * 5 < full[1],
+           "masked cands: a request its candidates cannot decide reads full rows (== full rows; " + std::to_string(calls[1]) + " candidate fetches, " +
+               std::to_string(full[1]) + " full-row fetches, " + std::to_string(full[0]) + " without candidates)");
+  else  // selected under its mask its candidates decide its rows: candidate rows throughout
+    expect(out[0].size() == 1 && out[0] == out[1] && full[1] * 5 < calls[1],
+           "masked selection: the same request on candidates selected under its mask (== full rows; " + std::to_string(calls[1]) + " candidate fetches, " +
+               std::to_string(full[1]) + " full-row fetches)");
 }
 
 // A constraint that forces runs of tokens: of every 6 positions, 2-4 allow one token each (a hash of the history),
@@ -1803,6 +1864,7 @@ class ForcingMask final : public core::TokenConstraint {
     h_ = HashMask::util_mix(h_ ^ static_cast<uint64_t>(t + 1));
     ++n_;
   }
+  std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<ForcingMask>(*this); }
   void forced(std::vector<int32_t> &out, int max) override {
     out.clear();
     uint64_t h = h_;
@@ -7630,6 +7692,12 @@ int main() {
   test_masked_trees();
   test_jump_forward();
   test_cand_fallback();
+  g_mask_sel = true;  // again, candidates selected under the masks
+  test_masked_cands();
+  test_masked_trees();
+  test_jump_forward();
+  test_cand_fallback();
+  g_mask_sel = false;
   test_tree_spec();
   test_early_events();
   test_join_step();

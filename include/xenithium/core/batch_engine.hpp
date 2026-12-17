@@ -280,6 +280,15 @@ class StepModel {
     (void)rows, (void)T, (void)ids, (void)vals;
     return 0;
   }
+  // Candidates under token masks: masks[r] = row r's allowed tokens (bit t of word t / 64; null = no mask). Each part
+  // then selects its T tiles by their best allowed value (a tile with none allowed ranks below every other), so a
+  // masked row's allowed candidates decide it (BatchEngine::masked_cands, selected = true). The values returned are
+  // still all 16 of each tile. A model without it ignores the masks (cand_masks() false).
+  virtual bool cand_masks() const { return false; }
+  virtual int logits_cands_masked(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks) {
+    (void)masks;
+    return logits_cands(rows, T, ids, vals);
+  }
   // Shared KV pages. kv_pool_tokens() > 0: the slots share a pool of that many tokens of KV, and a
   // sequence holds pages only for the positions it reserved: kv_reserve(slot, tokens) gives positions [0, tokens) of
   // the slot's sequence pages (all or nothing; false = the pool cannot now, nothing changed); kv_release(slot) returns
@@ -580,6 +589,7 @@ class BatchEngine final : public Engine {
     const int32_t *cid = nullptr;  // the row's candidates instead of row (cn > 0)
     const float *cval = nullptr;
     int cn = 0;
+    bool cmasked = false;  // the candidates were selected under the request's mask (StepModel::logits_cands_masked)
     int32_t tok = -1;
     TokenLogprob lp;
     bool has_lp = false;
@@ -607,13 +617,24 @@ class BatchEngine final : public Engine {
   // fid / fval and says whether a draw over them is the draw over the masked full row: every allowed token is a
   // candidate, or the need-th best allowed candidate (need = top_k, 1 for greedy) beats every part's bound strictly (a
   // token outside the candidates is at most its part's T-th best tile maximum). An all-zero mask is no mask (as
-  // Sampler::prepare): every candidate kept, exact.
+  // Sampler::prepare): every candidate kept, exact. selected: the tiles were selected by their best ALLOWED value
+  // (logits_cands_masked), so the bound is each part's T-th best allowed tile maximum (a tile without an allowed
+  // candidate: -inf; a part with fewer than T such tiles returned all its allowed tokens).
   static bool masked_cands(const uint64_t *allowed, int64_t vocab, const int32_t *ids, const float *vals, int n, int T, int parts, int need,
-                           std::vector<int32_t> &fid, std::vector<float> &fval);
+                           std::vector<int32_t> &fid, std::vector<float> &fval, bool selected = false);
 
  private:
   // A request's draw on its candidate row under its constraint (sample_rows): -1 = the full row decides.
-  int32_t masked_pick(Req &r, const int32_t *ids, const float *vals, int n);
+  int32_t masked_pick(Req &r, const int32_t *ids, const float *vals, int n, bool selected);
+  // The masks of a step's rows for logits_cands_masked (row_mask_, row_masked_): a constrained request's row j has the
+  // mask of the state its path leaves (the drafts before it accepted on a copy of its constraint); null = none.
+  // parents[k] = request k's tree (null = a chain). Returns whether any row has a mask.
+  bool step_masks(const std::vector<Req *> &reqs, const std::vector<int> &rr, const std::vector<int> &off, const int32_t *toks,
+                  const std::vector<const int *> &parents, int rows);
+  int cands_masked(int rows, int T, bool masks);
+  std::vector<uint64_t> mask_buf_;          // the rows' masks (step_masks)
+  std::vector<const uint64_t *> row_mask_;  // per row: into mask_buf_, or null
+  std::vector<uint8_t> row_masked_;         // per row: its candidates were selected under its mask
   // Whether the constraint constrains a step whose rows carry these tokens (drafts): it constrains now, or it waits for a
   // token among them (a draft </think>: the rows after it are constrained).
   static bool constrains(const Req &r, const int32_t *t, int n);

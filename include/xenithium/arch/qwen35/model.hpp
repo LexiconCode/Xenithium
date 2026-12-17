@@ -700,7 +700,7 @@ class Model {
   void logprob_stats(int rows, const int32_t *targets, int top, std::vector<float> &rec, std::vector<float> &xt);
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = cards x T x 16 returned; vals rounded as logits().
-  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks = nullptr);
   // The residual after the step on card c (bf16 bits [rows][hidden]): both cards must agree.
   std::vector<uint16_t> residual(int card, int rows);
   std::vector<uint16_t> final_hidden(int card, int rows);

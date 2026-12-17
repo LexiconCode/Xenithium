@@ -107,14 +107,17 @@ sycl::event head_select_tiles(sycl::queue &q, const float *logits, int ld, int r
 // every token outside a card's T tiles is below each selected tile's best
 // token, so for k <= T the k best of the union of both cards' candidates are the row's k best. Returns the gather;
 // select_event (optional) receives the selection's last launch.
+// mask (optional): per row and tile the 16 bits of its allowed columns (bit j = column t x 16 + j; row stride mask_ld
+// tiles, part p's tiles at p x n / P / 16); a masked tile's key is its best ALLOWED value (bf16-rounded), a tile with
+// none allowed has no key (after every other). The values gathered are still the tile's 16 raw logits.
 sycl::event head_cand_tiles(sycl::queue &q, const float *logits, int ld, int rows, int n, int T, void *scratch, int32_t *tiles, float *vals,
-                            sycl::event *select_event = nullptr);
+                            sycl::event *select_event = nullptr, const uint16_t *mask = nullptr, int mask_ld = 0);
 
 // ---- host reference --------------------------------------------------------------------------
 // head_select_tiles' set for one row: the T tiles with the largest fp32 maxima (ties to the lowest tile), ascending (per part).
 void head_select_ref(const float *row, int n, int T, int32_t *tiles);
 // head_cand_tiles' set for one row: the T tiles with the largest bf16-rounded maxima (-0 == +0; ties to the lowest tile), ascending (per part).
-void head_cand_ref(const float *row, int n, int T, int32_t *tiles);
+void head_cand_ref(const float *row, int n, int T, int32_t *tiles, const uint16_t *mask = nullptr);
 uint64_t pick_key(float logit, int64_t global_index);  // the device key of an fp32 logit
 // argmax of bf16-rounded logits over one row, ties to the lowest index.
 int64_t pick_ref(const float *row, int64_t n, int64_t col_base = 0);

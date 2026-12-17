@@ -887,7 +887,7 @@ class Model {
   void logits(int rows, std::vector<float> &out);
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = 2 x T x 16 returned; vals as logits().
-  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks = nullptr);
   // Log-softmax statistics of the head's current rows on the cards (kernels/head/logprob.hpp):
   // rec = [card][rows][kLpRec] records, xt[r] = the bf16 logit of targets[r] (+inf where < 0: no
   // target). The head's rows: the last step / verify, or a prefill slice inside on_rows. Waits.

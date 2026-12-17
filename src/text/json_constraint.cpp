@@ -778,6 +778,7 @@ class Constraint final : public core::TokenConstraint {
   void accept(int32_t token) override;
   int32_t waiting_for() const override { return wait_; }
   void forced(std::vector<int32_t> &out, int max) override;
+  std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<Constraint>(*this); }
   bool failed() const { return failed_; }
   bool complete() const;
   int computed = 0;

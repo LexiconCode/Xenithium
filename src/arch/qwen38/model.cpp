@@ -2617,9 +2617,9 @@ void Model::logits(int rows, std::vector<float> &out) {
   }
 }
 
-int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks) {
   if (rows < 1 || rows > buf_rows()) throw std::invalid_argument("model logits_cands: rows 1..buf_rows");
-  return cands_->run(per_card([&](int c) -> const float * { return head_->card(c).logits; }), rows, T, ids, vals);
+  return cands_->run(per_card([&](int c) -> const float * { return head_->card(c).logits; }), rows, T, ids, vals, masks, config().vocab);
 }
 
 namespace {

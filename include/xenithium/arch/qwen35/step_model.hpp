@@ -181,6 +181,10 @@ class StepModelAdapter final : public core::StepModel {
   int cand_tiles() const override { return HeadCands::max_tiles(); }  // 
   int cand_cards() const override { return m_.cards(); }
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override { return m_.logits_cands(rows, T, ids, vals); }
+  bool cand_masks() const override { return true; }
+  int logits_cands_masked(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks) override {
+    return m_.logits_cands(rows, T, ids, vals, masks);
+  }
   // the shared KV pool (ModelOptions:kv_pool_tokens); 0 with the fixed per-slot layout
   int64_t kv_pool_tokens() const override { return m_.kv_shared() ? m_.kv_pool_tokens() : 0; }
   int64_t kv_free_tokens() const override { return m_.kv_free_tokens(); }
