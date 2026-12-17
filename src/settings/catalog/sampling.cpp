@@ -66,6 +66,31 @@ constexpr Setting kEntries[] = {
          "`1.05`  mild\n"
          "\n"
          "Takes: - a little decode speed, as the presence penalty."},
+    {.key = "XEN_CONSTRAINT_IN_PROMPT", .flag = "--constraint-in-prompt", .label = "Tell the model the output format", .group = Group::sampling,
+     .kind = Kind::toggle, .bind = bind<&serve::Options::constraint_in_prompt>(), .value_hint = "0|1", .stub_reads = true,
+     .brief = "Structured output (response_format, guided_json / regex / grammar / choice): one line naming the schema, pattern, grammar or "
+         "choices at the end of the last user message, as OpenAI's structured outputs show the model its schema. The grammar still enforces "
+         "the format; the model knows it in advance, so it writes the fields in the schema's order, with its types and formats, instead of "
+         "being corrected token by token. A request's constraint_in_prompt (true / false) overrides it.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  the prompt as sent\n"
+         "\n"
+         "Gives: + field accuracy (JSON-schema extraction 94-97% -> 99.6-100% on Qwen4), shorter answers. Takes: - the line's prompt tokens "
+         "(a schema's size).\n"
+         "Output: changes for constrained requests (a different prompt)."},
+    {.key = "XEN_TOOL_GRAMMAR", .flag = "--tool-grammar", .label = "Constrain tool calls", .group = Group::sampling, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::tool_grammar>(), .value_hint = "0|1", .stub_reads = true,
+     .brief = "Tool calls with tool_choice auto on a chat format that has a tool-call grammar (Qwen4, Qwen3.8; a build with xgrammar): a "
+         "call is constrained once the model starts one: one of the offered tools' names, then that tool's parameters with their names, "
+         "types and required set. Text and reasoning stay free. A request's tool_grammar (true / false) overrides it.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  calls as the model writes them\n"
+         "\n"
+         "Gives: + no malformed calls (unknown tool, misnamed or missing parameter, wrong type). Takes: - a grammar compile per distinct "
+         "tool list (cached).\n"
+         "Output: changes for tool calls the model would have written malformed."},
     {.key = "XEN_THINKING", .flag = "--thinking", .label = "Thinking", .group = Group::sampling, .kind = Kind::choice,
      .bounds = {.choices = kThinkingChoices}, .bind = bind<&serve::Options::thinking>(), .value_hint = "auto|on|off", .stub_reads = true,
      .brief = "Whether chat requests that send neither `enable_thinking` (in `chat_template_kwargs`) nor `reasoning_effort` reason before "

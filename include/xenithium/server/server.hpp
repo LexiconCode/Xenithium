@@ -162,6 +162,11 @@ struct Config {
   // chat_template_kwargs) thinks: the launch's default as enable_thinking. nullopt = the chat format's own default. A
   // request's own value always wins, so the default never meets an effort it conflicts with.
   std::optional<bool> thinking;
+  // Structured output's request defaults (a request's constraint_in_prompt / tool_grammar overrides each): the format named
+  // at the end of the last user message (detail::constraint_note), and tool_choice auto calls constrained to the offered
+  // tools (ChatFormat::tool_call_grammar).
+  bool constraint_in_prompt = true;
+  bool tool_grammar = true;
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;

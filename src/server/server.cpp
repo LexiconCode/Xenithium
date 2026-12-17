@@ -2501,8 +2501,7 @@ struct Server::Impl final : core::EventSink {
       opt.images = cfg.media != nullptr;
       Value noted;  // the messages with the constraint told (constraint_note)
       {
-        static const bool by_default = util::env_is_one("XEN_CONSTRAINT_IN_PROMPT");
-        bool tell = by_default;
+        bool tell = cfg.constraint_in_prompt;
         if (!read_bool(r, "constraint_in_prompt", tell, err)) return send_error(err);
         if (tell)
           if (const std::string note = detail::constraint_note(constraint_schema, constrained, raw_choice, xg.on, static_cast<int>(xg.kind), xg.source); !note.empty()) {
@@ -2696,8 +2695,7 @@ struct Server::Impl final : core::EventSink {
       } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && text::xgrammar_available()) {
         // tool_choice auto (XEN_TOOL_GRAMMAR, or the request's tool_grammar): a call the model starts is one of the
         // offered tools with its parameters' names and types (ChatFormat::tool_call_grammar); text and reasoning stay free
-        static const bool by_default = util::env_is_one("XEN_TOOL_GRAMMAR");
-        bool want = by_default;
+        bool want = cfg.tool_grammar;
         if (!read_bool(r, "tool_grammar", want, err)) return send_error(err);
         if (want)
           if (const Value tag = chat_fmt->tool_call_grammar(*tools, parallel_calls); tag.is_object()) {

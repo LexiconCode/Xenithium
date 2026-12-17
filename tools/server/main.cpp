@@ -368,6 +368,8 @@ int server_main(int argc, char **argv) {
   if (scfg.thinking)
     std::fprintf(stderr, "server: thinking %s for chat requests without enable_thinking / reasoning_effort (--thinking)\n",
                  *scfg.thinking ? "on" : "off");
+  scfg.constraint_in_prompt = o.constraint_in_prompt != 0;
+  scfg.tool_grammar = o.tool_grammar != 0;
   scfg.eos_ids = eos;
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)
