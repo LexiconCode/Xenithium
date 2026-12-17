@@ -150,6 +150,7 @@ struct Options {
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)
   int jump_forward = 1;  // a constrained request verifies its grammar's forced tokens as drafts (0 = off)
+  int grammar_draft_pick = 1;  // a ruled-out draft is replaced by the drafter's best candidate the grammar allows (0 = off)
   int lookup_deep = 1;  // a copying request's lookup proposes as many tokens as one sequence's rows carry (0 = the drafter's depth)
   int conf_rows = 1;  // rows by the drafts' confidence (0 = off, 1 = on, the default; qwen38 with the DFlash drafter)
 

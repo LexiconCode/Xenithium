@@ -343,6 +343,17 @@ constexpr Setting kEntries[] = {
          "Gives: + a little decode speed on structured output where the drafter guesses wrong (a fixed key it has not seen).\n"
          "Takes: - nothing on other requests.\n"
          "Output: the same."},
+    {.key = "XEN_GRAMMAR_DRAFT_PICK", .flag = "--grammar-draft-pick", .label = "Grammar draft pick", .group = Group::speculative, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::grammar_draft_pick>(), .value_hint = "0|1", .needs = {Capability::draft_scheduling},
+     .brief = "Structured output: where the drafter's guess is not allowed by the request's grammar or schema, the step guesses the "
+         "drafter's best candidate there that is allowed (of its top 16) instead, and checks the guesses after it as before.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  a guess the grammar rules out ends the guesses there (jump-forward may fill them)\n"
+         "\n"
+         "Gives: + decode speed on structured output where the drafter's first choice breaks the format.\n"
+         "Takes: - nothing on other requests.\n"
+         "Output: the same."},
     {.key = "XEN_CONF_ROWS", .flag = "--conf-rows", .label = "Rows by draft confidence", .group = Group::speculative, .kind = Kind::toggle,
      .bind = bind<&serve::Options::conf_rows>(), .value_hint = "0|1", .needs = {Capability::arch_listed},
      .brief = "Several streams that each guess 3 tokens per step (13-16 of 16 slots, 7-8): each step checks all guesses only for the streams whose "

@@ -35,6 +35,14 @@ class TokenConstraint {
   // Bitset over the vocabulary (bit t of word t / 64) of the tokens allowed next; null = any token.
   virtual const uint64_t* allowed() = 0;
   virtual void accept(int32_t token) = 0;
+  // Accepts the token when the constraint allows it (true); else the state stays as it was (false). The engine walks
+  // drafts with it: a constraint that can check one token without its whole mask overrides it.
+  virtual bool try_accept(int32_t token) {
+    const uint64_t* m = allowed();
+    if (m && !((m[static_cast<size_t>(token) >> 6] >> (token & 63)) & 1)) return false;
+    accept(token);
+    return true;
+  }
   // The token the constraint waits for before it constrains anything (a thinking chat's </think>), -1 = constraining
   // now. While it waits allowed() is null and the request decodes as an unconstrained one (the engine's fast paths).
   virtual int32_t waiting_for() const { return -1; }
@@ -232,8 +240,11 @@ struct Stats {
   // Jump-forward (BatchConfig::jump_forward): steps whose drafts were a grammar's forced tokens, and those accepted.
   uint64_t jf_steps = 0, jf_accepted_tokens = 0;
   // Drafts the request's grammar rules out (BatchEngine::jump_forward): steps with one, and the drafts from the first
-  // such one to the end of the chain (a tree: all its drafts) - rows verified for nothing unless jump-forward fills them.
+  // such one to the end of the chain (a tree: the nodes it drops). Of those, the drafts replaced by the drafter's best
+  // candidate the grammar allows (BatchConfig::grammar_draft_pick), and the rows the step no longer verifies (a chain
+  // cut short, a tree's dropped nodes, less what jump-forward put in).
   uint64_t grammar_rejected_steps = 0, grammar_rejected_drafts = 0;
+  uint64_t grammar_picked_drafts = 0, grammar_trimmed_drafts = 0;
   uint64_t prompt_tokens = 0;
   uint64_t generation_tokens = 0;
   uint64_t requests_finished = 0;

@@ -2111,8 +2111,12 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.jf_accepted_tokens));
     metric("xenithium:grammar_rejected_draft_steps_total", "counter", "Steps with a draft the request's grammar rules out.",
            static_cast<double>(st.grammar_rejected_steps));
-    metric("xenithium:grammar_rejected_drafts_total", "counter", "Drafts from the first one a grammar rules out to the end of its chain.",
+    metric("xenithium:grammar_rejected_drafts_total", "counter", "Drafts a grammar rules out: from the first to the end of its chain (a tree: the nodes dropped).",
            static_cast<double>(st.grammar_rejected_drafts));
+    metric("xenithium:grammar_picked_drafts_total", "counter", "Ruled-out drafts replaced by the drafter's best candidate the grammar allows.",
+           static_cast<double>(st.grammar_picked_drafts));
+    metric("xenithium:grammar_trimmed_drafts_total", "counter", "Draft rows not verified because the grammar rules them out.",
+           static_cast<double>(st.grammar_trimmed_drafts));
     {  // per draft position: [i] / [i - 1] is position i's conditional acceptance
       const char* name = "vllm:spec_decode_num_accepted_tokens_per_pos_total";
       s += "# HELP ";

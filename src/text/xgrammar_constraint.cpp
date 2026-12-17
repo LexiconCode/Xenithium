@@ -193,8 +193,8 @@ class FreeConstraint final : public core::TokenConstraint {
 
 class XgConstraint final : public core::TokenConstraint {
  public:
-  XgConstraint(const xgrammar::CompiledGrammar &g, int64_t vocab, int32_t start_after)
-      : m_(g), wait_(start_after), mask_(static_cast<size_t>((vocab + 63) / 64), 0), words_((vocab + 31) / 32) {}
+  XgConstraint(const xgrammar::CompiledGrammar &g, int64_t vocab, int32_t start_after, std::shared_ptr<const std::vector<uint64_t>> special)
+      : m_(g), wait_(start_after), mask_(static_cast<size_t>((vocab + 63) / 64), 0), words_((vocab + 31) / 32), special_(std::move(special)) {}
 
   const uint64_t *allowed() override {
     if (wait_ >= 0 || failed_ || m_.IsTerminated()) return nullptr;
@@ -230,6 +230,7 @@ class XgConstraint final : public core::TokenConstraint {
     }
     c->failed_ = failed_;
     c->words_ = words_;
+    c->special_ = special_;
     return c;
   }
   XgConstraint(xgrammar::GrammarMatcher m, int64_t vocab64, int32_t wait)
@@ -264,6 +265,31 @@ class XgConstraint final : public core::TokenConstraint {
     }
   }
 
+  // One token against the grammar without its mask (xgrammar's AcceptToken: a refused token leaves the state as it
+  // was). A special token is decided by the mask: xgrammar logs a warning for each one it refuses.
+  bool try_accept(int32_t token) override {
+    if (wait_ >= 0 || failed_ || m_.IsTerminated()) {  // nothing constrained here (allowed() is null)
+      accept(token);
+      return true;
+    }
+    if (token < 0 || static_cast<size_t>(token >> 6) >= mask_.size()) return false;
+    if (special_ && static_cast<size_t>(token >> 6) < special_->size() && (((*special_)[static_cast<size_t>(token >> 6)] >> (token & 63)) & 1)) {
+      const uint64_t *m = allowed();
+      if (m && !((m[static_cast<size_t>(token >> 6)] >> (token & 63)) & 1)) return false;
+      accept(token);
+      return true;
+    }
+    try {
+      if (!m_.AcceptToken(token)) return false;
+    } catch (const std::exception& e) {
+      xg_failed("accept", e.what());
+      failed_ = true;
+      return true;
+    }
+    have_ = false;
+    return true;
+  }
+
   bool complete() const { return wait_ < 0 && !failed_ && (m_.IsTerminated() || m_.IsCompleted()); }
 
  private:
@@ -273,15 +299,21 @@ class XgConstraint final : public core::TokenConstraint {
   std::vector<uint64_t> mask_;
   int64_t words_;
   bool have_ = false;  // last_ is this state's answer
+  std::shared_ptr<const std::vector<uint64_t>> special_;  // the tokenizer's special tokens (bit t of word t / 64)
   const uint64_t *last_ = nullptr;
 };
 
 class XgSpec final : public core::ConstraintSpec {
  public:
-  XgSpec(xgrammar::CompiledGrammar g, int64_t vocab, int32_t start_after) : g_(std::move(g)), vocab_(vocab), start_after_(start_after) {}
+  XgSpec(xgrammar::CompiledGrammar g, int64_t vocab, int32_t start_after) : g_(std::move(g)), vocab_(vocab), start_after_(start_after) {
+    auto b = std::make_shared<std::vector<uint64_t>>(static_cast<size_t>((vocab + 63) / 64), 0);
+    for (const int32_t t : g_.GetTokenizerInfo().GetSpecialTokenIds())
+      if (t >= 0 && static_cast<size_t>(t >> 6) < b->size()) (*b)[static_cast<size_t>(t >> 6)] |= uint64_t{1} << (t & 63);
+    special_ = std::move(b);
+  }
   std::unique_ptr<core::TokenConstraint> start() const override {
     try {
-      return std::make_unique<XgConstraint>(g_, vocab_, start_after_);
+      return std::make_unique<XgConstraint>(g_, vocab_, start_after_, special_);
     } catch (const std::exception& e) {
       xg_failed("start", e.what());
       return std::make_unique<FreeConstraint>();
@@ -292,6 +324,7 @@ class XgSpec final : public core::ConstraintSpec {
   xgrammar::CompiledGrammar g_;
   int64_t vocab_;
   int32_t start_after_;
+  std::shared_ptr<const std::vector<uint64_t>> special_;
 };
 
 }  // namespace

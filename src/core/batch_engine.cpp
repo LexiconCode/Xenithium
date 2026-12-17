@@ -340,67 +340,149 @@ std::pair<double, double> BatchEngine::pf_fit() const {
   return {a, b};
 }
 
-// The drafts against the request's grammar: the first one it does not allow (a chain: walked on a copy of the
-// constraint; a tree: its first draft only) cannot be accepted, nor can any after it on its path. Counted
-// (grammar_rejected_*). Jump-forward then puts the grammar's forced tokens from that point in those rows, when it forces
-// any (a chain, at most as many rows as the drafter's drafts: the step's layout holds). An allowed draft stays: it is
-// the model's own split of the forced text more often than the grammar's longest tokens are (measured: forced drafts
-// in place of allowed ones were accepted 77 times in 470 steps). r.jf_from = the first forced row's draft index.
+// The drafts against the request's grammar, walked on copies of its state (TokenConstraint::try_accept). A draft it
+// rules out cannot be accepted, nor can any after it on its path, so:
+// - a chain: at such a draft the drafter's best candidate there that the grammar allows takes its place
+//   (BatchConfig::grammar_draft_pick; StepModel::draft_cands, best first) and the walk goes on; with none allowed the
+//   grammar's forced tokens fill the rest (jump-forward), else the chain ends there (those rows are not verified). An
+//   allowed draft stays: it is the model's own split of a forced text more often than the grammar's longest tokens are
+//   (measured: forced drafts in place of allowed ones were accepted 77 times in 470 steps).
+// - a tree: a node it rules out goes, with the nodes under it (the rest keep their preorder); a tree left with no node
+//   becomes a chain of the drafter's best candidates, walked as above (at most as many rows: the step's layout holds).
+// Counted (grammar_*). Returns true when forced tokens were put in: r.jf_from = the first forced row's draft index.
 bool BatchEngine::jump_forward(Req &r) {
   r.jf_from = 0;
   if (!r.constraint || r.drafts.empty() || r.lk_used) return false;
-  const uint64_t *al = r.constraint->allowed();  // null: this position is free (or before </think>); a later one may not be
   auto ok = [](const uint64_t *m, int32_t t) { return !m || ((m[static_cast<size_t>(t) >> 6] >> (t & 63)) & 1); };
   const int n = static_cast<int>(r.drafts.size());
-  int bad = -1;
-  std::unique_ptr<TokenConstraint> c;
-  if (!ok(al, r.drafts[0])) {
-    bad = 0;
-  } else if (r.tree.empty() && n > 1 && (c = r.constraint->clone())) {
-    c->accept(r.drafts[0]);
-    for (int i = 1; i < n; ++i) {
-      if (!ok(c->allowed(), r.drafts[static_cast<size_t>(i)])) {
-        bad = i;
-        break;
-      }
-      c->accept(r.drafts[static_cast<size_t>(i)]);
-    }
+  const bool tree = !r.tree.empty();
+  if (tree) {  // a preorder tree of these drafts (parents before children), or left as it is
+    if (r.tree.size() != static_cast<size_t>(n) + 1) return false;
+    for (int j = 1; j <= n; ++j)
+      if (r.tree[static_cast<size_t>(j)] < 0 || r.tree[static_cast<size_t>(j)] >= j) return false;
   }
-  if (bad < 0) return false;
-  if (draft_log_) {  // the candidates at the first ruled-out draft, and which the grammar allows there
-    const uint64_t *mk = bad == 0 ? al : c->allowed();
-    const auto cv = m_.draft_cands(r.slot);
+  constexpr int kC = 16;  // candidates per draft position (StepModel::draft_cands)
+  const std::vector<int32_t> cv = cfg_.grammar_draft_pick ? m_.draft_cands(r.slot) : std::vector<int32_t>{};
+  const int cpos = static_cast<int>(cv.size()) / kC;
+  int rejected = 0, picked = 0;
+  bool jf = false;
+  // XEN_GRAMMAR_DRAFT_LOG: the first ruled-out draft of a chain (a tree: its first draft), its candidates and which
+  // the grammar allows there (mk: the mask before it), the forced run from there
+  auto log_reject = [&](int pos, const uint64_t *mk, TokenConstraint &c) {
+    const auto lc = m_.draft_cands(r.slot);
     auto &x = r.rej;
     x = {};
-    x.pos = bad;
-    x.draft = r.drafts[static_cast<size_t>(bad)];
-    x.tree = !r.tree.empty();
-    if (cv.size() >= static_cast<size_t>(bad + 1) * 16) {
+    x.pos = pos;
+    x.draft = r.drafts[static_cast<size_t>(pos)];
+    x.tree = tree;
+    if (lc.size() >= static_cast<size_t>(pos + 1) * kC) {
       x.have = true;
-      for (int b = 0; b < 16; ++b) {
-        x.cand[b] = cv[static_cast<size_t>(bad) * 16 + static_cast<size_t>(b)];
-        if (ok(mk, x.cand[b])) x.allowed |= static_cast<uint16_t>(1u << b);
+      for (int q = 0; q < kC; ++q) {
+        x.cand[q] = lc[static_cast<size_t>(pos) * kC + static_cast<size_t>(q)];
+        if (ok(mk, x.cand[q])) x.allowed |= static_cast<uint16_t>(1u << q);
       }
     }
     std::vector<int32_t> f;
-    (bad == 0 ? r.constraint.get() : c.get())->forced(f, 4);
+    c.forced(f, 4);
     x.forced = static_cast<int>(f.size());
+  };
+  // a chain on c (the state before r.drafts[0]), up to `rows` drafts
+  auto walk = [&](TokenConstraint &c, int rows) {
+    const int m = static_cast<int>(r.drafts.size());
+    int i = 0;
+    for (; i < m; ++i) {
+      const int32_t t = r.drafts[static_cast<size_t>(i)];
+      if (c.try_accept(t)) continue;
+      if (rejected == 0) {
+        rejected = m - i;
+        if (draft_log_) log_reject(i, c.allowed(), c);
+      }
+      bool got = false;
+      for (int q = 0; i < cpos && q < kC && !got; ++q) {
+        const int32_t x = cv[static_cast<size_t>(i) * kC + static_cast<size_t>(q)];
+        got = x >= 0 && x != t && c.try_accept(x);
+        if (got) r.drafts[static_cast<size_t>(i)] = x;
+      }
+      if (!got) break;
+      ++picked;
+    }
+    if (i == m && m > 0) return;
+    std::vector<int32_t> f;
+    if (cfg_.jump_forward) c.forced(f, rows - i);
+    r.drafts.resize(static_cast<size_t>(i));
+    if (!f.empty()) {
+      r.drafts.insert(r.drafts.end(), f.begin(), f.end());
+      r.jf_from = i;
+      jf = true;
+    }
+  };
+  std::unique_ptr<TokenConstraint> root = r.constraint->clone();
+  if (!root) {  // a constraint that cannot copy itself: its first draft only, against its mask
+    const uint64_t *al = r.constraint->allowed();
+    if (ok(al, r.drafts[0])) return false;
+    rejected = n;
+    if (draft_log_) log_reject(0, al, *r.constraint);
+    std::vector<int32_t> f;
+    if (cfg_.jump_forward) r.constraint->forced(f, n);
+    r.drafts = std::move(f);
+    r.tree.clear();
+    jf = !r.drafts.empty();
+  } else if (!tree) {
+    walk(*root, n);
+  } else {
+    const std::vector<int> par = r.tree;
+    std::vector<int> last(static_cast<size_t>(n) + 1, -1);  // each node's last child (its state then moves on)
+    for (int j = 1; j <= n; ++j) last[static_cast<size_t>(par[static_cast<size_t>(j)])] = j;
+    std::vector<std::unique_ptr<TokenConstraint>> st(static_cast<size_t>(n) + 1);  // the state after each node
+    std::vector<char> keep(static_cast<size_t>(n) + 1, 0);
+    st[0] = std::move(root);
+    keep[0] = 1;
+    if (draft_log_) {
+      const uint64_t *al = r.constraint->allowed();
+      if (!ok(al, r.drafts[0])) log_reject(0, al, *r.constraint);
+    }
+    int kept = 1;
+    for (int j = 1; j <= n; ++j) {
+      const size_t pj = static_cast<size_t>(par[static_cast<size_t>(j)]);
+      if (!keep[pj]) continue;  // under a dropped node
+      auto &sp = st[pj];
+      std::unique_ptr<TokenConstraint> sj = last[pj] == j ? std::move(sp) : sp ? sp->clone() : nullptr;  // null: unchecked
+      if (sj && !sj->try_accept(r.drafts[static_cast<size_t>(j) - 1])) continue;
+      keep[static_cast<size_t>(j)] = 1;
+      ++kept;
+      st[static_cast<size_t>(j)] = std::move(sj);
+    }
+    if (kept == n + 1) return false;
+    rejected = n + 1 - kept;
+    if (kept > 1) {  // the nodes left, in preorder, their parents renumbered
+      std::vector<int> idx(static_cast<size_t>(n) + 1, 0), np{-1};
+      std::vector<int32_t> nd;
+      for (int j = 1; j <= n; ++j)
+        if (keep[static_cast<size_t>(j)]) {
+          idx[static_cast<size_t>(j)] = static_cast<int>(np.size());
+          np.push_back(idx[static_cast<size_t>(par[static_cast<size_t>(j)])]);
+          nd.push_back(r.drafts[static_cast<size_t>(j) - 1]);
+        }
+      r.drafts = std::move(nd);
+      r.tree = std::move(np);
+    } else {  // no node left: a chain of the drafter's best candidates
+      r.tree.clear();
+      r.drafts.clear();
+      for (int i = 0; i < std::min(n, cpos); ++i) r.drafts.push_back(cv[static_cast<size_t>(i) * kC]);
+      if (auto c = r.constraint->clone()) walk(*c, n);
+    }
   }
+  if (rejected == 0) return false;
+  if (picked > 0 || jf) r.conf.clear();
+  else if (r.conf.size() > r.drafts.size()) r.conf.resize(r.drafts.size());
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.grammar_rejected_steps++;
-    stats_.grammar_rejected_drafts += static_cast<uint64_t>(r.tree.empty() ? n - bad : n);  // a tree: every node under its root
+    stats_.grammar_rejected_drafts += static_cast<uint64_t>(rejected);
+    stats_.grammar_picked_drafts += static_cast<uint64_t>(picked);
+    stats_.grammar_trimmed_drafts += static_cast<uint64_t>(std::max(0, n - static_cast<int>(r.drafts.size())));
   }
-  if (!cfg_.jump_forward) return false;
-  std::vector<int32_t> f;
-  (bad == 0 ? r.constraint.get() : c.get())->forced(f, n - bad);
-  if (f.empty()) return false;
-  r.drafts.resize(static_cast<size_t>(bad));
-  r.drafts.insert(r.drafts.end(), f.begin(), f.end());
-  r.tree.clear();
-  r.conf.clear();
-  r.jf_from = bad;
-  return true;
+  return jf;
 }
 
 

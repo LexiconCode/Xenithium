@@ -1180,6 +1180,12 @@ class FakeModel final : public core::StepModel {
   // tree = the drafts are a tree (draft_parents): along the chain drafts_for gives, each node first
   // gets a leaf sibling (the right token where the chain's draft is wrong, else a wrong one), then the chain node
   bool tree = false;
+  // cands = draft_cands: the target's 16 best tokens at each draft position (the DFlash drafter's top-16)
+  bool cands = false;
+  std::vector<std::vector<int32_t>> cands_;
+  std::vector<int32_t> draft_cands(int s) const override {
+    return cands && static_cast<size_t>(s) < cands_.size() ? cands_[static_cast<size_t>(s)] : std::vector<int32_t>{};
+  }
   int tree_verifies = 0, tree_side_accepts = 0, multi_tree_verifies = 0;  // tree verifies of several segments
   // StepModel:wide_depth / wide_from (a lone sequence's wider block after a good verify)
   int wide_d = 0, wide_f = 0, wide_verifies = 0;
@@ -1402,6 +1408,25 @@ class FakeModel final : public core::StepModel {
   std::vector<std::vector<int>> pending_par_;  // their tree parents (empty: a chain)
   std::vector<int32_t> drafts_of(int s, const std::vector<int32_t> &h, int32_t next, int n) {
     auto d = drafts_for(h, next, n);
+    if (cands) {  // draft_cands: along the drafter's first path, the target's 16 best tokens per position (value, then id)
+      if (cands_.size() <= static_cast<size_t>(s)) cands_.resize(static_cast<size_t>(s) + 1);
+      auto &cv = cands_[static_cast<size_t>(s)];
+      cv.clear();
+      auto hh = h;
+      hh.push_back(next);
+      std::vector<float> row;
+      std::vector<int32_t> ids(static_cast<size_t>(vocab_));
+      for (const int32_t x : d) {
+        row_of(pick_of(hh), row);
+        for (int i = 0; i < vocab_; ++i) ids[static_cast<size_t>(i)] = i;
+        std::partial_sort(ids.begin(), ids.begin() + 16, ids.end(), [&](int32_t a, int32_t b) {
+          const float va = row[static_cast<size_t>(a)], vb = row[static_cast<size_t>(b)];
+          return va != vb ? va > vb : a < b;
+        });
+        cv.insert(cv.end(), ids.begin(), ids.begin() + 16);
+        hh.push_back(x);
+      }
+    }
     if (conf_d > 0) {  // the drafter's probabilities (draft_probs): high for a right draft, low for a wrong one
       if (probs_.size() <= static_cast<size_t>(s)) probs_.resize(static_cast<size_t>(s) + 1);
       auto &pr = probs_[static_cast<size_t>(s)];
@@ -2010,6 +2035,61 @@ void test_jump_forward() {
   }
   expect(s2.spec_accepted_tokens > s1.spec_accepted_tokens,
          "jump-forward: more accepted drafts than the drafter alone (" + std::to_string(s2.spec_accepted_tokens) + " vs " + std::to_string(s1.spec_accepted_tokens) + ")");
+}
+
+// Grammar draft pick (BatchConfig::grammar_draft_pick) and trimming: a mask that allows 30% of the vocabulary, a
+// drafter with the target's top-16 per position. Output == plain decoding (greedy and sampled; chains, trees; picks on,
+// off, no candidates); picks are made and accepted (more accepted draft tokens than without); ruled-out rows trimmed.
+void test_grammar_draft_pick() {
+  const int V = 4096;
+  auto run = [&](int depth, bool tree, bool cands, bool pick, std::map<uint64_t, std::vector<int32_t>> &out, core::Stats &st, int &errors) {
+    FakeModel fm(4, 4096, 16, V);
+    fm.depth = depth;
+    fm.rows_max = 16;
+    fm.tree = tree;
+    fm.rich = true;
+    fm.cands = cands;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.adaptive_depth = false;
+    bc.grammar_draft_pick = pick;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    for (int i = 0; i < 6; ++i) {
+      core::SamplingParams p;
+      p.temperature = i % 2 ? 0.8f : 0.0f;
+      p.has_seed = true;
+      p.seed = 91 + i;
+      p.max_tokens = 90;
+      p.ignore_eos = true;
+      p.constraint = std::make_shared<HashMaskSpec>(V, 300, -1);
+      e.submit(static_cast<uint64_t>(1 + i), prompt_of(60 + i, 10 + i), p);
+    }
+    c.wait(6, 60);
+    st = e.stats();
+    e.stop();
+    out = c.toks;
+    errors = fm.errors;
+  };
+  std::map<uint64_t, std::vector<int32_t>> plain, off, chain, tree, nocand;
+  core::Stats s0, s1, s2, s3, s4;
+  int e0 = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0;
+  run(0, false, false, true, plain, s0, e0);
+  run(3, false, true, false, off, s1, e1);
+  run(3, false, true, true, chain, s2, e2);
+  run(7, true, true, true, tree, s3, e3);
+  run(3, false, false, true, nocand, s4, e4);
+  expect(plain.size() == 6 && plain == off && plain == chain && plain == tree && plain == nocand && e0 + e1 + e2 + e3 + e4 == 0,
+         "grammar draft pick: 6 requests (greedy + sampled) under a 30% mask == plain decoding, picks off, chains, trees, no candidates");
+  expect(s1.grammar_picked_drafts == 0 && s4.grammar_picked_drafts == 0 && s2.grammar_picked_drafts > 0 &&
+             s2.spec_accepted_tokens > s1.spec_accepted_tokens,
+         "grammar draft pick: ruled-out drafts replaced by the best allowed candidate (" + std::to_string(s2.grammar_picked_drafts) +
+             " picks), accepted draft tokens " + std::to_string(s1.spec_accepted_tokens) + " -> " + std::to_string(s2.spec_accepted_tokens));
+  expect(s1.grammar_trimmed_drafts > 0 && s3.grammar_trimmed_drafts > 0 && s3.grammar_rejected_drafts >= s3.grammar_trimmed_drafts,
+         "grammar draft pick: ruled-out rows not verified (chain " + std::to_string(s1.grammar_trimmed_drafts) + ", tree " +
+             std::to_string(s3.grammar_trimmed_drafts) + " of " + std::to_string(s3.grammar_rejected_drafts) + " dropped nodes)");
 }
 
 // Constrained requests verify draft trees (each walked row under the mask its path left): == plain decoding, with and
@@ -7878,12 +7958,14 @@ int main() {
   test_masked_cands();
   test_masked_trees();
   test_jump_forward();
+  test_grammar_draft_pick();
   test_constraint_note();
   test_cand_fallback();
   g_mask_sel = true;  // again, candidates selected under the masks
   test_masked_cands();
   test_masked_trees();
   test_jump_forward();
+  test_grammar_draft_pick();
   test_cand_fallback();
   g_mask_sel = false;
   test_tree_spec();

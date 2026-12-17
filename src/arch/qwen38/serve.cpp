@@ -385,7 +385,8 @@ class Backend final : public serve::Backend {
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
-    if (m.has_dflash() && util::env_set("XEN_GRAMMAR_DRAFT_LOG")) model_->dflash()->keep_draft_cands(true);  // the engine's log
+    // the drafter's top-16 per position: the engine's grammar draft pick (--grammar-draft-pick) and its log
+    if (m.has_dflash() && (o_.grammar_draft_pick != 0 || util::env_set("XEN_GRAMMAR_DRAFT_LOG"))) model_->dflash()->keep_draft_cands(true);
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
                  m.kv_shared() ? "pool shared by the slots" : "fixed per slot", static_cast<long long>(m.kv_pool_tokens()), m.kv_bytes(0) / 1073741824.0,
                  m.kv_bytes(m.cards() - 1) / 1073741824.0, static_cast<long long>(m.capacity()));

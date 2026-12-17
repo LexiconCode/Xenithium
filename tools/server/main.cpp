@@ -195,6 +195,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.lookup = o.lookup;
   bc.lookup_deep = o.lookup_deep != 0;
   bc.jump_forward = o.jump_forward != 0;
+  bc.grammar_draft_pick = o.grammar_draft_pick != 0;
   bc.conf_rows = o.conf_rows != 0;
   return bc;
 }

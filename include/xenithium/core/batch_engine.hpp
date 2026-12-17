@@ -480,6 +480,10 @@ struct BatchConfig {
   // closing bracket, a fixed literal) verifies those as its drafts, instead of the drafter's, when the drafter's first
   // draft is not allowed there. Lossless: they are drafts, checked like any other.
   bool jump_forward = true;
+  // Grammar draft pick: where a constrained request's draft is ruled out by its grammar, the drafter's best candidate
+  // there that the grammar allows takes its place (StepModel::draft_cands, best first) and the drafts after it are
+  // checked as before. Lossless: they are drafts, checked like any other.
+  bool grammar_draft_pick = true;
   // Rows by the drafts' confidence: with a model that offers it (StepModel::conf_layouts), a step's rows go to the
   // drafts most likely accepted - k requests verify b rows, the rest b2 - among a fixed set of layouts whose step
   // graphs were recorded ahead, the one of the most expected tokens per ms (StepModel::conf_update_ms). A draft's
