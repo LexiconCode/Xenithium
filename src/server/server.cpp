@@ -2706,6 +2706,18 @@ struct Server::Impl final : core::EventSink {
           sp.prefix_mark = static_cast<int32_t>(i);
           break;
         }
+    // the prefix cache's head mark = where a leading system message (the tools are rendered into it) ends: the next
+    // message's header. New conversations with the same system prompt and tools render the same tokens up to there.
+    if (chat && im_start >= 0 && prompt.size() > 2 && prompt[0] == im_start) {
+      std::string role;  // the header's role (a tokenizer may split it into several pieces)
+      for (size_t k = 1; k < prompt.size() && k < 9 && role.size() < 6; ++k) tok.decode_piece(prompt[k], role, false);
+      if (role.rfind("system", 0) == 0)
+        for (size_t i = 2; i < prompt.size() && static_cast<int64_t>(i) < sp.prefix_mark; ++i)
+          if (prompt[i] == im_start) {
+            sp.prefix_head = static_cast<int32_t>(i);
+            break;
+          }
+    }
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
       const int32_t after = chat && thinking ? think_end : -1;

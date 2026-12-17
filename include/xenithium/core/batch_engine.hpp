@@ -428,6 +428,12 @@ struct BatchConfig {
   // lands one chunk below the snapshot the next turn continues from, and that one stays plain: once the store is full of
   // marks a plain save finds nothing it may displace and is not taken at all. No call boundary moves: outputs are unchanged.
   bool prefix_mark_last = false;
+  // prefix_mark_head (XEN_PC_MARK_HEAD=1): a request's SamplingParams::prefix_head (aligned down to snap_align) also ends a
+  // prefill call, and the snapshot there is a mark (pc_head). A model with recurrent state continues only from a
+  // snapshot, and the reply-start mark alone is past where a new conversation with the same system prompt and tools
+  // differs: without it such prompts are read from the start every time. Costs one call boundary per cold prompt;
+  // both sides keep a cold prefill's numerics (aligned, snap_align rows or more after it).
+  bool prefix_mark_head = false;
   // prefix_slot_reserve (XEN_PC_SLOT_RESERVE=1): one snapshot per slot is never given up for another slot's snapshot: a
   // parked slot's newest one its next turn can continue from (below its last prompt's end with a drafter, at or below
   // it without: prefix_strict), a running slot's newest. The store's LRU runs over the rest; the asking slot's own
@@ -756,6 +762,7 @@ class BatchEngine final : public Engine {
   void pc_snapshot(int slot, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
   bool pc_inside(const Req &r) const;  // r's cut goes inside a call (StepModel:snap_inside)
   int pf_call_rows(const Req &r) const;  // the next prefill call's rows when nothing decodes
+  int64_t pc_head(const Req &r) const;  // where r's prefill is cut for the shared head's snapshot (-1: nowhere)
   int64_t pc_cut(const Req &r) const;  // where r's prefill is cut for the next turn's snapshot (-1: nowhere)
   struct PcCand {  // a cached state a prompt can continue from
     int src = -1;   // its slot (-1: none)

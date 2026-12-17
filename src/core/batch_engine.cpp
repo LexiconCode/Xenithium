@@ -1869,6 +1869,19 @@ int64_t BatchEngine::pc_cut(const Req &r) const {
   return a > 0 && TN - al >= 0 ? a : -1;
 }
 
+// Where a request's prefill call is cut so a snapshot exists at the end of its fixed head (prefix_mark_head): its
+// prefix_head rounded down to snap_align, at least prefix_min_tokens in, at least snap_align rows before the prompt's end,
+// and before the reply cut (pc_cut; at or past it that one serves). Always a call end, never a capture inside a call:
+// a call captures one position, and the reply cut keeps it. -1: no cut.
+int64_t BatchEngine::pc_head(const Req &r) const {
+  if (!pc_on_ || !cfg_.prefix_mark_head || r.params.prefix_head < 0) return -1;
+  const int64_t al = std::max(1, m_.snap_align()), TN = static_cast<int64_t>(r.prompt.size());
+  const int64_t h = r.params.prefix_head / al * al;
+  if (h <= 0 || h < cfg_.prefix_min_tokens || h > TN - al) return -1;
+  if (const int64_t a = pc_cut(r); a >= 0 && h >= a) return -1;
+  return h;
+}
+
 // The rows of r's next prefill call when nothing decodes. Up to prefill_chunk rows, ending at the request's cut (pc_cut)
 // and never leaving fewer than snap_align rows to a later call, except the one a cold prefill has too: from position 0
 // that is the schedule (calls at multiples of the chunk, the last one possibly short); from a cached prefix R (a
@@ -1885,6 +1898,7 @@ int BatchEngine::pf_call_rows(const Req &r) const {
   // a cut the model snapshots inside a call ends no call
   if (const int64_t a = pc_cut(r); a > p && !pc_inside(r)) t = std::min(t, a);
   if (const int64_t h = r.share_cut; h > p && !pc_inside(r)) t = std::min(t, h);  // a waiting request continues from there (pc_leader)
+  if (const int64_t hc = pc_head(r); hc > p) t = std::min(t, hc);  // the shared head's snapshot ends a call
   if (const int64_t c_last = (TN - 1) / ch * ch; TN - c_last < al && c_last > p) t = std::min(t, c_last);
   int64_t n = std::min(ch, t - p);
   if (const int64_t rest = t - p - n; rest > 0 && rest < al) n = (t - p - al) / al * al;
@@ -2662,7 +2676,7 @@ void BatchEngine::loop() {
         // prompt
         if (const int64_t e = static_cast<int64_t>(r.prefilled), al = std::max(1, m_.snap_align());
             pc_on_ && e >= cfg_.prefix_min_tokens && e % al == 0)
-          pc_snapshot(r.slot, e, r.prefilled == r.prompt.size() || e == pc_cut(r) ||
+          pc_snapshot(r.slot, e, r.prefilled == r.prompt.size() || e == pc_cut(r) || e == pc_head(r) ||
                                      (cfg_.prefix_mark_last && e == (static_cast<int64_t>(r.prompt.size()) - 1) / al * al));
         // prompt tokens counted once (a recompute after a preemption is not new prompt input)
         if (const size_t hi = std::min(r.prefilled, r.prompt_len); hi > r.prompt_counted) {
@@ -2829,6 +2843,7 @@ void BatchEngine::loop() {
           // snapshots inside a call (below)
           if (const int64_t h = q.share_cut; h > p && h < p + n && !pc_inside(q)) n = static_cast<int>(h - p);
           if (const int64_t a = pc_cut(q); a > p && a < p + n && !pc_inside(q)) n = static_cast<int>(a - p);
+          if (const int64_t hc = pc_head(q); hc > p && hc < p + n) n = static_cast<int>(hc - p);
         }
         return n;
         };

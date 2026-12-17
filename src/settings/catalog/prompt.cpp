@@ -177,6 +177,18 @@ constexpr Setting kEntries[] = {
          "Gives (1): + time to first token of the next turns when several conversations share a small store.\n"
          "Takes (1): - a slot that finds the store full of other slots' kept snapshots saves none.\n"
          "Needs: the prefix cache. Output: the same as without the cache."},
+    {.key = "XEN_PC_MARK_HEAD", .flag = "--pc-mark-head", .label = "Prefix cache mark the shared head", .group = Group::prompt, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::pc_mark_head>(), .value_hint = "0|1", .hidden = true,
+     .brief = "Prefix cache policy. Where a chat prompt's system message (with its tools) ends becomes a protected snapshot too, so a new "
+         "conversation with the same system prompt and tools, or the next step of an agent that sends only its newest turn, continues from "
+         "there instead of reading the head again.\n"
+         "\n"
+         "`1`  mark it (the default)\n"
+         "`0`  off\n"
+         "\n"
+         "Gives (1): + time to first token of every request that shares a long system prompt with an earlier one.\n"
+         "Takes (1): - one extra prompt call per prompt read cold, and a snapshot of host RAM per distinct head.\n"
+         "Needs: the prefix cache. Output: the same as without the cache."},
     {.key = "XEN_PC_FORK_UNSHARED", .label = "Prefix cache reserve after a fork", .group = Group::prompt, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
      .brief = "Prefix cache policy. A snapshot that continues in another slot of a model that shares the pages below the snapshot (Qwen3.8-27B) "

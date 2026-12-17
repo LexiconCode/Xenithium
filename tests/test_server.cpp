@@ -4232,12 +4232,14 @@ struct RecEngine final : core::Engine {
   core::StubEngine &stub;
   std::mutex mu;
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
+  std::vector<int32_t> heads;  // prefix_head
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
     {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
+      heads.push_back(p.prefix_head);
     }
     stub.submit(id, std::move(prompt), p);
   }
@@ -5354,10 +5356,30 @@ void test_prefix_mark(const std::string &tokdir) {
        "{\"role\":\"user\",\"content\":\"and 3+3?\"}],\"max_tokens\":4}",
        &st1);
   post(r.base + "/v1/completions", "{\"prompt\":\"<|im_start|>user hi\",\"max_tokens\":4}", &st2);
+  int st3 = 0;
+  post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"2+2?\"},{\"role\":\"assistant\",\"content\":\"4\"},"
+       "{\"role\":\"user\",\"content\":\"and 3+3?\"}],\"max_tokens\":4}", &st3);
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;
+  std::vector<int32_t> heads;
   {
     std::lock_guard<std::mutex> lk(rec.mu);
     got = rec.got;
+    heads = rec.heads;
+  }
+  {  // the head mark: the second <|im_start|> when the prompt starts with a system block (the request's own, or the one the
+     // template renders when the request has none); none on a completion
+    const int32_t ims0 = tok.token_id("<|im_start|>");
+    auto second = [&](const std::vector<int32_t> &pr) {
+      for (size_t i = 1; i < pr.size(); ++i)
+        if (pr[i] == ims0) return static_cast<int32_t>(i);
+      return int32_t{-1};
+    };
+    const int32_t want_h = got.size() == 3 ? second(got[0].first) : -2, want_d = got.size() == 3 ? second(got[2].first) : -2;
+    expect(st3 == 200 && heads.size() == 3 && want_h > 0 && heads[0] == want_h && heads[1] == -1 && want_d > 0 && heads[2] == want_d,
+           "server: a chat request's head mark is where its system block ends (" + std::to_string(heads.empty() ? -2 : heads[0]) + " of " +
+               std::to_string(want_h) + "; the template's own system block " + std::to_string(heads.size() > 2 ? heads[2] : -9) + " of " +
+               std::to_string(want_d) + "); none on a completion (" + std::to_string(heads.size() > 1 ? heads[1] : -9) + ")");
+    if (got.size() == 3) got.pop_back();
   }
   const int32_t ims = tok.token_id("<|im_start|>");
   bool ok = st1 == 200 && st2 == 200 && got.size() == 2 && ims >= 0;
@@ -5892,6 +5914,60 @@ void test_yarn_tiers() {
            tag + "the repeated prompt reuses its prefix (" + (a2 ? "yes" : "no") + "), the longer prompt in tier 1 " + (b2 ? "reuses it" : "does not") +
                " (want " + (tiers ? "not" : "reuse") + "), no tier misuse");
   }
+}
+
+// prefix_mark_head: prompts A and B share a 48-token head (a system message with tools) and differ after it. With the head
+// mark B continues from the snapshot at the head (aligned to snap_align 8); without it B reads its prompt from the start.
+// Every output is the same as the prompt run alone on a fresh engine.
+void test_prefix_head() {
+  const auto head = prompt_of(5, 48);
+  auto a = head, b = head;
+  const auto ta = prompt_of(6, 40), tb = prompt_of(7, 40);
+  a.insert(a.end(), ta.begin(), ta.end());
+  b.insert(b.end(), tb.begin(), tb.end());
+  auto run = [&](bool on, const std::vector<std::vector<int32_t>> &prs, std::vector<std::vector<int32_t>> &out, uint64_t &hits, int &errs) {
+    FakeModel fm(2, 1024, 1024, kVocab);  // one prefill call per prompt, as the real model's 4096-row chunks give
+    fm.snap_cap = 16;
+    fm.align = 8;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_min_tokens = 16;
+    bc.prefix_mark_min = 16;
+    bc.prefix_mark_last = true;
+    bc.prefix_slot_reserve = true;
+    bc.prefix_mark_head = on;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    bool ok = true;
+    uint64_t id = 0;
+    for (const auto &pr : prs) {
+      core::SamplingParams p;
+      p.temperature = 0.0f;
+      p.ignore_eos = true;
+      p.max_tokens = 12;
+      p.prefix_mark = static_cast<int32_t>(pr.size()) - 3;  // a 3-token generation prompt
+      p.prefix_head = 45;                                    // the head's end (aligned down: 40)
+      e.submit(++id, pr, p);
+      ok &= c.wait(static_cast<size_t>(id), 30);
+    }
+    e.stop();
+    hits = e.stats().prefix_hits;
+    errs = fm.errors;
+    for (uint64_t i = 1; i <= id; ++i) out.push_back(c.toks[i]);
+    return ok;
+  };
+  std::vector<std::vector<int32_t>> on, off, alone_a, alone_b;
+  uint64_t h_on = 0, h_off = 0, h0 = 0;
+  int e_on = 0, e_off = 0, e0 = 0;
+  const bool ok = run(true, {a, b}, on, h_on, e_on) && run(false, {a, b}, off, h_off, e_off) && run(false, {a}, alone_a, h0, e0) &&
+                  run(false, {b}, alone_b, h0, e0);
+  expect(ok && e_on == 0 && e_off == 0, "prefix head: every request runs to max_tokens, no model misuse");
+  expect(h_on >= 40 && h_off == 0, "prefix head: B continues from the shared head's snapshot with the mark (" + std::to_string(h_on) +
+                                       " tokens), from nothing without it (" + std::to_string(h_off) + ")");
+  expect(on.size() == 2 && off.size() == 2 && on == off && on[0] == alone_a[0] && on[1] == alone_b[0],
+         "prefix head: outputs are the same with and without the mark and as each prompt alone");
 }
 
 // a KV pool shared by the slots (FakeModel pages of 8 tokens). A pool too small for every running
@@ -7772,6 +7848,7 @@ int main() {
   test_yarn_tiers();
   test_prefix_cache();
   test_prefix_policy();
+  test_prefix_head();
   test_prefill_fit();
   test_prefill_inputs();
   test_warm_up();
