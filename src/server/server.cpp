@@ -125,50 +125,6 @@ json::Value with_constraint_note(const json::Value& messages, const std::string&
   return out;
 }
 
-// tool_choice auto with Qwen XML tool calls: the structural tag of xgrammar's qwen_3_5 builtin (builtin_structural_tag.py).
-// Text is free; once the model writes "<tool_call>\n<function=" the call is one of the offered tools' names, then that
-// tool's parameters (qwen_xml: a string raw, anything else as JSON) with their schema's names, types and required set.
-json::Value tool_grammar_tag(const json::Value& tools, bool parallel_calls) {
-  using Value = json::Value;
-  Value tags = Value::array();
-  for (const Value& t : tools.arr) {
-    const Value* f = t.get_object("function");
-    const std::string* name = f ? f->get_string("name") : nullptr;
-    if (!name) continue;
-    const Value* given = f->get("parameters");
-    Value params = given && given->is_object() ? *given : Value::object();
-    if (params.obj.empty()) {
-      params.set("type", Value::string("object"));
-      params.set("properties", Value::object());
-    }
-    Value content = Value::object();
-    content.set("type", Value::string("json_schema"));
-    content.set("json_schema", std::move(params));
-    content.set("style", Value::string("qwen_xml"));
-    Value tag = Value::object();
-    tag.set("type", Value::string("tag"));
-    tag.set("begin", Value::string("<tool_call>\n<function=" + *name + ">\n"));
-    tag.set("content", std::move(content));
-    tag.set("end", Value::string("\n</function>\n</tool_call>"));
-    tags.push(std::move(tag));
-  }
-  if (tags.arr.empty()) return Value();
-  Value trig = Value::array(), ex = Value::array();
-  trig.push(Value::string("<tool_call>\n<function="));
-  ex.push(Value::string("<think>"));
-  ex.push(Value::string("</think>"));
-  Value fmt = Value::object();
-  fmt.set("type", Value::string("triggered_tags"));
-  fmt.set("triggers", std::move(trig));
-  fmt.set("tags", std::move(tags));
-  fmt.set("excludes", std::move(ex));
-  fmt.set("stop_after_first", Value::boolean(!parallel_calls));
-  Value out = Value::object();
-  out.set("type", Value::string("structural_tag"));
-  out.set("format", std::move(fmt));
-  return out;
-}
-
 }  // namespace detail
 
 namespace {
@@ -2448,6 +2404,10 @@ struct Server::Impl final : core::EventSink {
     if (!parse_response_format(r, constraint_schema, constrained, raw_choice, xg, err)) return send_error(err);
 
     auto& prompt = p.prompt;
+    // where the chat prompt's leading system turns end (the renderer's turn roles, PromptSegment::role) and its ids up
+    // to there, checked again once the media are in (-1: no such head)
+    int64_t head = -1;
+    std::vector<int32_t> head_ids;
     auto& prompt_text = p.prompt_text;
     bool& thinking = p.thinking;
     bool& tools_on = p.tools_on;
@@ -2548,12 +2508,18 @@ struct Server::Impl final : core::EventSink {
       prompt.clear();
       std::string rendered;  // the whole prompt text (the placeholder-literal path below)
       bool data_segments = false;  // message data tokenized without special tokens (Qwen4): a quoted placeholder is text already
+      int turns = 0;  // 0 before the first turn header, 1 inside the leading system turns, 2 past them
       for (const auto& seg : segments) {  // scaffolding with special tokens, message data as plain text (Qwen4)
+        if (!seg.role.empty() && turns < 2) {
+          if (seg.role != "system" && turns == 1) head = static_cast<int64_t>(prompt.size());
+          turns = seg.role == "system" ? 1 : 2;
+        }
         const auto ids = text::encode_segment(tok, seg);
         prompt.insert(prompt.end(), ids.begin(), ids.end());
         rendered += seg.text;
         data_segments |= !seg.special;
       }
+      if (head > 0) head_ids.assign(prompt.begin(), prompt.begin() + head);
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
         util::FetchBudget fetch_budget = util::fetch_budget(cfg.fetch);  // all of this request's downloads together
         // Each image and video frame puts its tokens in the prompt. Once they pass the context no output fits, so the
@@ -2727,15 +2693,14 @@ struct Server::Impl final : core::EventSink {
         }
         constrained = true;
         raw_choice = false;
-      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && chat_fmt->qwen_xml_tools() &&
-                 text::xgrammar_available()) {
+      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && text::xgrammar_available()) {
         // tool_choice auto (XEN_TOOL_GRAMMAR, or the request's tool_grammar): a call the model starts is one of the
-        // offered tools with its parameters' names and types (detail::tool_grammar_tag); text and reasoning stay free
+        // offered tools with its parameters' names and types (ChatFormat::tool_call_grammar); text and reasoning stay free
         static const bool by_default = util::env_is_one("XEN_TOOL_GRAMMAR");
         bool want = by_default;
         if (!read_bool(r, "tool_grammar", want, err)) return send_error(err);
         if (want)
-          if (const Value tag = detail::tool_grammar_tag(*tools, parallel_calls); tag.is_object()) {
+          if (const Value tag = chat_fmt->tool_call_grammar(*tools, parallel_calls); tag.is_object()) {
             xg.on = true;
             xg.kind = text::XgrammarKind::structural_tag;
             xg.source = json::dump(tag);
@@ -2778,22 +2743,13 @@ struct Server::Impl final : core::EventSink {
           sp.prefix_mark = static_cast<int32_t>(i);
           break;
         }
-    // the prefix cache's head mark = where the leading system turns end: the first message header that is not a system
-    // turn. Qwen4 renders the reasoning-effort line and the tools as a system turn of their own and the request's system
-    // message as a second one; new conversations with the same system prompt and tools render the same tokens up to here.
-    if (chat && im_start >= 0 && prompt.size() > 2 && prompt[0] == im_start) {
-      auto role_at = [&](size_t h) {  // the role after a header (a tokenizer may split it into several pieces)
-        std::string role;
-        for (size_t k = h + 1; k < prompt.size() && k < h + 9 && role.size() < 6; ++k) tok.decode_piece(prompt[k], role, false);
-        return role;
-      };
-      if (role_at(0).rfind("system", 0) == 0)
-        for (size_t i = 1; i < prompt.size() && static_cast<int64_t>(i) < sp.prefix_mark; ++i)
-          if (prompt[i] == im_start && role_at(i).rfind("system", 0) != 0) {
-            sp.prefix_head = static_cast<int32_t>(i);
-            break;
-          }
-    }
+    // the prefix cache's head mark = where the leading system turns end (the renderer's turn roles), when the media left
+    // the ids before it as they were. Qwen4 renders the reasoning-effort line and the tools as a system turn of their
+    // own and the request's system message as a second one; new conversations with the same system prompt and tools
+    // render the same tokens up to here.
+    if (chat && head > 0 && (sp.prefix_mark < 0 || head < sp.prefix_mark) && static_cast<size_t>(head) < prompt.size() &&
+        std::equal(head_ids.begin(), head_ids.end(), prompt.begin()))
+      sp.prefix_head = static_cast<int32_t>(head);
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
       const int32_t after = chat && thinking ? think_end : -1;

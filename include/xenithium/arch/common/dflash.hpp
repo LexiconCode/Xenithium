@@ -231,7 +231,7 @@ class DFlash {
     return slot >= 0 && static_cast<size_t>(slot) < probs_.size() ? probs_[static_cast<size_t>(slot)] : none;
   }
   void keep_draft_probs(bool on) { keep_probs_ = on; }
-  // Diagnostic (XEN_GRAMMAR_DRAFT_LOG): after a pass, each of the slot's block rows' 16 candidates (best first; draft
+  // After a pass (grammar draft pick, XEN_GRAMMAR_DRAFT_LOG): each of the slot's block rows' kDfTopK candidates (best first; draft
   // row j's at [16 j, 16 j + 16), chains and trees alike: a tree node at depth d drew from row d). Kept only after
   // keep_draft_cands(true).
   const std::vector<int32_t> &draft_cands(int slot) const {

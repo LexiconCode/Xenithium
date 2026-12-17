@@ -40,6 +40,9 @@ struct ChatOptions {
 struct PromptSegment {
   std::string text;
   bool special = true;
+  // The role of the message turn whose header this segment is (ChatML "<|im_start|>user\n", GLM "<|user|>"); empty: not a
+  // header. The server's prefix-cache head mark is where the leading system turns end.
+  std::string role = {};
 };
 
 class Tokenizer;  // xenithium/text/tokenizer.hpp
@@ -126,9 +129,19 @@ class ChatFormat {
   // tool_choice "none": true = the prompt is rendered without the tools (Flint), false = rendered with them (the
   // parser still drops calls).
   virtual bool exclude_tools_on_none() const { return false; }
-  // Tool calls written as Qwen XML (<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>...): the server can
-  // constrain a call the model starts (XEN_TOOL_GRAMMAR, xgrammar's qwen_xml style).
-  virtual bool qwen_xml_tools() const { return false; }
+  // The xgrammar structural tag that constrains a tool call the model starts to one of `tools` (an OpenAI tools array)
+  // with its parameters' names and types; text outside a call stays free (XEN_TOOL_GRAMMAR). Null: the format has none.
+  virtual json::Value tool_call_grammar(const json::Value &tools, bool parallel_calls) const {
+    (void)tools, (void)parallel_calls;
+    return {};
+  }
+  // A rendered prompt text as segments split at its turn headers (PromptSegment::role), all scaffolding: the format's
+  // render_segments for a flat template, and a Jinja-rendered prompt of this format's family. Each header is a special
+  // token, so the ids equal the whole text's. Default: one segment, no roles.
+  virtual void split_turns(std::string text, std::vector<PromptSegment> &out) const {
+    out.clear();
+    out.push_back({std::move(text), true});
+  }
 };
 
 // The chat format of a key (model:Arch:chat_format: the arch id, or a checkpoint family's such as qwen4); nullptr when

@@ -64,6 +64,13 @@
 
 namespace xenithium::core {
 
+// A drafter's candidates per draft position, best first: position j's are ids[j * width, j * width + width).
+struct DraftCands {
+  std::span<const int32_t> ids;
+  int width = 0;
+  int positions() const { return width > 0 ? static_cast<int>(ids.size()) / width : 0; }
+};
+
 class StepModel {
  public:
   virtual ~StepModel() = default;
@@ -204,12 +211,11 @@ class StepModel {
   virtual bool conf_replays(std::span<const int> slots, std::span<const int> rows) const { (void)slots, (void)rows; return false; }
   virtual double conf_update_ms(int sequences, int rows) const { (void)sequences, (void)rows; return 0; }
   virtual std::vector<float> draft_probs(int slot) const { (void)slot; return {}; }
-  // Diagnostic (XEN_GRAMMAR_DRAFT_LOG): each of the slot's last draft rows' 16 drafter candidates, best first (empty:
-  // unknown).
-  virtual const std::vector<int32_t> &draft_cands(int slot) const {
+  // The drafter's candidates at each of the slot's last draft positions, best first (grammar draft pick,
+  // XEN_GRAMMAR_DRAFT_LOG). None by default.
+  virtual DraftCands draft_cands(int slot) const {
     (void)slot;
-    static const std::vector<int32_t> none;
-    return none;
+    return {};
   }
   // KV positions one decode step of a sequence at draft depth d writes past its position (the verify rows and the drafter
   // passes after it, up to the next drafts; d 0: the one row). Default: the MTP drafter's.
@@ -771,6 +777,7 @@ class BatchEngine final : public Engine {
   bool pc_inside(const Req &r) const;  // r's cut goes inside a call (StepModel:snap_inside)
   int pf_call_rows(const Req &r) const;  // the next prefill call's rows when nothing decodes
   int64_t pc_head(const Req &r) const;  // where r's prefill is cut for the shared head's snapshot (-1: nowhere)
+  int64_t pc_call_cut(const Req &r) const;  // the next of those cuts r's prefill call ends at (-1: none)
   int64_t pc_cut(const Req &r) const;  // where r's prefill is cut for the next turn's snapshot (-1: nowhere)
   struct PcCand {  // a cached state a prompt can continue from
     int src = -1;   // its slot (-1: none)

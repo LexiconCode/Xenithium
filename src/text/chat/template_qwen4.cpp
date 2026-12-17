@@ -25,6 +25,9 @@ void sp(std::vector<PromptSegment> &out, std::string_view t) {  // scaffolding
 void dt(std::vector<PromptSegment> &out, std::string_view t) {  // data
   if (!t.empty()) out.push_back({std::string(t), false});
 }
+void hd(std::vector<PromptSegment> &out, const std::string &role) {  // a turn header
+  out.push_back({"<|im_start|>" + role + "\n", true, role});
+}
 
 std::string repr(const Value *v) {  // Python repr of a JSON value as json.loads made it
   if (!v) return "None";
@@ -254,7 +257,7 @@ bool render_template_qwen4(const Value &messages, const std::vector<Message> &ms
 
   // The reasoning-effort instruction is a system turn of its own, first; the tools go into it.
   const bool have_tools = tools && tools->is_array() && !tools->arr.empty();
-  sp(out, "<|im_start|>system\n");
+  hd(out, "system");
   dt(out, "Reasoning effort is set to " + effort + ".");
   if (have_tools) {
     sp(out, "\n\n");
@@ -265,15 +268,15 @@ bool render_template_qwen4(const Value &messages, const std::vector<Message> &ms
   for (size_t i : order) {
     const Message &m = msgs[i];
     if (role[i] == "system" || role[i] == "user") {
-      sp(out, "<|im_start|>" + role[i] + "\n");
+      hd(out, role[i]);
       content(m, out);
       sp(out, "<|im_end|>\n");
     } else if (role[i] == "tool") {
-      sp(out, "<|im_start|>tool\n");
+      hd(out, "tool");
       content(m, out);
       sp(out, "\n<|im_end|>\n");
     } else {
-      sp(out, "<|im_start|>assistant\n");
+      hd(out, "assistant");
       std::vector<PromptSegment> block;
       content(m, block);
       // the content's outer data text is stripped, up to the first media segment on each side
@@ -299,7 +302,7 @@ bool render_template_qwen4(const Value &messages, const std::vector<Message> &ms
     }
   }
   if (opt.add_generation_prompt) {
-    sp(out, "<|im_start|>assistant\n");
+    hd(out, "assistant");
     // the next token may be </think> (no reasoning) or reasoning; with thinking off the think block is pre-filled
     // empty. No padding newline.
     sp(out, "<think>");

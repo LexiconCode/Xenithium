@@ -1183,9 +1183,9 @@ class FakeModel final : public core::StepModel {
   // cands = draft_cands: the target's 16 best tokens at each draft position (the DFlash drafter's top-16)
   bool cands = false;
   std::vector<std::vector<int32_t>> cands_;
-  const std::vector<int32_t> &draft_cands(int s) const override {
-    static const std::vector<int32_t> none;
-    return cands && static_cast<size_t>(s) < cands_.size() ? cands_[static_cast<size_t>(s)] : none;
+  core::DraftCands draft_cands(int s) const override {
+    if (!cands || static_cast<size_t>(s) >= cands_.size()) return {};
+    return {cands_[static_cast<size_t>(s)], 16};
   }
   int tree_verifies = 0, tree_side_accepts = 0, multi_tree_verifies = 0;  // tree verifies of several segments
   // StepModel:wide_depth / wide_from (a lone sequence's wider block after a good verify)
@@ -1959,48 +1959,63 @@ void test_constraint_note() {
   expect(d.arr.size() == 1 && *d.arr[0].get_string("content") == "Be brief.\n\nNOTE", "constraint note: no user message: the system message");
 }
 
+// One engine run of 6 constrained requests (odd ones sampled, seeds from seed0) on a FakeModel with a 16-row drafter:
+// fm_setup / bc_setup set the drafter and the engine options, spec makes each request's constraint.
+struct ConstrainedRun {
+  std::map<uint64_t, std::vector<int32_t>> toks;
+  core::Stats st;
+  int errors = 0;
+};
+ConstrainedRun run_constrained(uint64_t seed0, int prompt0, const std::function<std::shared_ptr<core::ConstraintSpec>()> &spec,
+                               const std::function<void(FakeModel &)> &fm_setup, const std::function<void(core::BatchConfig &)> &bc_setup) {
+  FakeModel fm(4, 4096, 16, 4096);
+  fm.rows_max = 16;
+  fm.rich = true;
+  fm_setup(fm);
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.adaptive_depth = false;
+  bc_setup(bc);
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  for (int i = 0; i < 6; ++i) {
+    core::SamplingParams p;
+    p.temperature = i % 2 ? 0.8f : 0.0f;
+    p.has_seed = true;
+    p.seed = seed0 + static_cast<uint64_t>(i);
+    p.max_tokens = 90;
+    p.ignore_eos = true;
+    p.constraint = spec();
+    e.submit(static_cast<uint64_t>(1 + i), prompt_of(prompt0 + i, 10 + i), p);
+  }
+  c.wait(6, 60);
+  ConstrainedRun out;
+  out.st = e.stats();
+  e.stop();
+  out.toks = c.toks;
+  out.errors = fm.errors;
+  return out;
+}
+
 void test_jump_forward() {
   const int V = 4096;
-  auto run = [&](int depth, bool tree, int cand_T, bool jf, std::map<uint64_t, std::vector<int32_t>> &out, core::Stats &st, int &errors) {
-    FakeModel fm(4, 4096, 16, V);
-    fm.depth = depth;
-    fm.rows_max = 16;
-    fm.tree = tree;
-    fm.rich = true;
-    fm.cand_T = cand_T;
-    core::BatchConfig bc;
-    bc.eos_ids = {0};
-    bc.log_interval_s = 0;
-    bc.adaptive_depth = false;
-    bc.jump_forward = jf;
-    core::BatchEngine e(fm, bc);
-    Collect c;
-    e.start(&c);
-    for (int i = 0; i < 6; ++i) {
-      core::SamplingParams p;
-      p.temperature = i % 2 ? 0.8f : 0.0f;
-      p.has_seed = true;
-      p.seed = 71 + i;
-      p.max_tokens = 90;
-      p.ignore_eos = true;
-      p.constraint = std::make_shared<ForcingSpec>(V);
-      e.submit(static_cast<uint64_t>(1 + i), prompt_of(80 + i, 10 + i), p);
-    }
-    c.wait(6, 60);
-    st = e.stats();
-    e.stop();
-    out = c.toks;
-    errors = fm.errors;
+  auto run = [&](int depth, bool tree, int cand_T, bool jf) {
+    return run_constrained(
+        71, 80, [&] { return std::make_shared<ForcingSpec>(V); },
+        [&](FakeModel &fm) {
+          fm.depth = depth;
+          fm.tree = tree;
+          fm.cand_T = cand_T;
+        },
+        [&](core::BatchConfig &bc) { bc.jump_forward = jf; });
   };
-  std::map<uint64_t, std::vector<int32_t>> plain, off, on_chain, on_tree, on_cand;
-  core::Stats s0, s1, s2, s3, s4;
-  int e0 = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0;
-  run(0, false, 0, true, plain, s0, e0);
-  run(3, false, 0, false, off, s1, e1);
-  run(3, false, 0, true, on_chain, s2, e2);
-  run(7, true, 0, true, on_tree, s3, e3);
-  run(3, false, 32, true, on_cand, s4, e4);
-  expect(plain.size() == 6 && plain == off && plain == on_chain && plain == on_tree && plain == on_cand && e0 + e1 + e2 + e3 + e4 == 0,
+  const auto plain = run(0, false, 0, true), off = run(3, false, 0, false), chain = run(3, false, 0, true), tree = run(7, true, 0, true),
+             cand = run(3, false, 32, true);
+  const auto &s1 = off.st, &s2 = chain.st, &s3 = tree.st, &s4 = cand.st;
+  expect(plain.toks.size() == 6 && plain.toks == off.toks && plain.toks == chain.toks && plain.toks == tree.toks && plain.toks == cand.toks &&
+             plain.errors + off.errors + chain.errors + tree.errors + cand.errors == 0,
          "jump-forward: 6 requests (greedy + sampled) with forced runs == plain decoding, == jump-forward off; chains, trees, candidate rows");
   expect(s1.jf_steps == 0 && s2.jf_steps > 0 && s2.jf_accepted_tokens > 0 && s3.jf_accepted_tokens > 0 && s4.jf_accepted_tokens > 0,
          "jump-forward: forced drafts verified and accepted (chain " + std::to_string(s2.jf_accepted_tokens) + " tokens in " + std::to_string(s2.jf_steps) +
@@ -2012,10 +2027,7 @@ void test_jump_forward() {
     const std::string path = "/tmp/xen-test-draft-log." + std::to_string(::getpid());
     std::remove(path.c_str());
     ::setenv("XEN_GRAMMAR_DRAFT_LOG", path.c_str(), 1);
-    std::map<uint64_t, std::vector<int32_t>> logged;
-    core::Stats s5;
-    int e5 = 0;
-    run(3, false, 0, false, logged, s5, e5);
+    const auto logged = run(3, false, 0, false);
     ::unsetenv("XEN_GRAMMAR_DRAFT_LOG");
     std::ifstream in(path);
     int lines = 0, reached = 0, bad = 0;
@@ -2030,7 +2042,7 @@ void test_jump_forward() {
       if (tgt >= 0 && tgt == static_cast<int64_t>(j.get("draft")->num)) ++bad;
     }
     std::remove(path.c_str());
-    expect(logged == plain && e5 == 0 && lines == static_cast<int>(s5.grammar_rejected_steps) && reached > 0 && bad == 0,
+    expect(logged.toks == plain.toks && logged.errors == 0 && lines == static_cast<int>(logged.st.grammar_rejected_steps) && reached > 0 && bad == 0,
            "jump-forward: the draft log has a line per counted step (" + std::to_string(lines) + ", " + std::to_string(reached) +
                " reached by the verify), output unchanged");
   }
@@ -2043,46 +2055,21 @@ void test_jump_forward() {
 // off, no candidates); picks are made and accepted (more accepted draft tokens than without); ruled-out rows trimmed.
 void test_grammar_draft_pick() {
   const int V = 4096;
-  auto run = [&](int depth, bool tree, bool cands, bool pick, std::map<uint64_t, std::vector<int32_t>> &out, core::Stats &st, int &errors) {
-    FakeModel fm(4, 4096, 16, V);
-    fm.depth = depth;
-    fm.rows_max = 16;
-    fm.tree = tree;
-    fm.rich = true;
-    fm.cands = cands;
-    core::BatchConfig bc;
-    bc.eos_ids = {0};
-    bc.log_interval_s = 0;
-    bc.adaptive_depth = false;
-    bc.grammar_draft_pick = pick;
-    core::BatchEngine e(fm, bc);
-    Collect c;
-    e.start(&c);
-    for (int i = 0; i < 6; ++i) {
-      core::SamplingParams p;
-      p.temperature = i % 2 ? 0.8f : 0.0f;
-      p.has_seed = true;
-      p.seed = 91 + i;
-      p.max_tokens = 90;
-      p.ignore_eos = true;
-      p.constraint = std::make_shared<HashMaskSpec>(V, 300, -1);
-      e.submit(static_cast<uint64_t>(1 + i), prompt_of(60 + i, 10 + i), p);
-    }
-    c.wait(6, 60);
-    st = e.stats();
-    e.stop();
-    out = c.toks;
-    errors = fm.errors;
+  auto run = [&](int depth, bool tree, bool cands, bool pick) {
+    return run_constrained(
+        91, 60, [&] { return std::make_shared<HashMaskSpec>(V, 300, -1); },
+        [&](FakeModel &fm) {
+          fm.depth = depth;
+          fm.tree = tree;
+          fm.cands = cands;
+        },
+        [&](core::BatchConfig &bc) { bc.grammar_draft_pick = pick; });
   };
-  std::map<uint64_t, std::vector<int32_t>> plain, off, chain, tree, nocand;
-  core::Stats s0, s1, s2, s3, s4;
-  int e0 = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0;
-  run(0, false, false, true, plain, s0, e0);
-  run(3, false, true, false, off, s1, e1);
-  run(3, false, true, true, chain, s2, e2);
-  run(7, true, true, true, tree, s3, e3);
-  run(3, false, false, true, nocand, s4, e4);
-  expect(plain.size() == 6 && plain == off && plain == chain && plain == tree && plain == nocand && e0 + e1 + e2 + e3 + e4 == 0,
+  const auto plain = run(0, false, false, true), off = run(3, false, true, false), chain = run(3, false, true, true), tree = run(7, true, true, true),
+             nocand = run(3, false, false, true);
+  const auto &s1 = off.st, &s2 = chain.st, &s3 = tree.st, &s4 = nocand.st;
+  expect(plain.toks.size() == 6 && plain.toks == off.toks && plain.toks == chain.toks && plain.toks == tree.toks && plain.toks == nocand.toks &&
+             plain.errors + off.errors + chain.errors + tree.errors + nocand.errors == 0,
          "grammar draft pick: 6 requests (greedy + sampled) under a 30% mask == plain decoding, picks off, chains, trees, no candidates");
   expect(s1.grammar_picked_drafts == 0 && s4.grammar_picked_drafts == 0 && s2.grammar_picked_drafts > 0 &&
              s2.spec_accepted_tokens > s1.spec_accepted_tokens,
@@ -3764,29 +3751,25 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     json::parse(R"([{"type":"function","function":{"name":"click","parameters":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}}},
                     {"type":"function","function":{"name":"type_text","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}}])",
                 tools);
-    const json::Value tag = xenithium::server::detail::tool_grammar_tag(tools, true);
+    const json::Value tag = text::open_chat_format("qwen4")->tool_call_grammar(tools, true);
     std::string terr;
     const auto ts = tag.is_object() ? text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(tag), -1, terr) : nullptr;
     const char *call = "<tool_call>\n<function=click>\n<parameter=x>\n5\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>";
-    const std::vector<std::string> good = {"Just text.", std::string("Clicking.\n") + call,
-                                           "<tool_call>\n<function=type_text>\n<parameter=text>\nhello world\n</parameter>\n</function>\n</tool_call>"};
-    const std::vector<std::string> bad = {"<tool_call>\n<function=left_click>\n<parameter=x>\n5\n</parameter>\n</function>\n</tool_call>",
-                                          "<tool_call>\n<function=click>\n<parameter=x>\nfive\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>",
-                                          "<tool_call>\n<function=click>\n<parameter=x>\n5\n</parameter>\n</function>\n</tool_call>",
-                                          "<tool_call>\n<function=click>\n<parameter=dx>\n5\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>"};
+    const std::pair<std::string, bool> texts[] = {  // (text, valid)
+        {"Just text.", true},
+        {std::string("Clicking.\n") + call, true},
+        {"<tool_call>\n<function=type_text>\n<parameter=text>\nhello world\n</parameter>\n</function>\n</tool_call>", true},
+        {"<tool_call>\n<function=left_click>\n<parameter=x>\n5\n</parameter>\n</function>\n</tool_call>", false},
+        {"<tool_call>\n<function=click>\n<parameter=x>\nfive\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>", false},
+        {"<tool_call>\n<function=click>\n<parameter=x>\n5\n</parameter>\n</function>\n</tool_call>", false},
+        {"<tool_call>\n<function=click>\n<parameter=dx>\n5\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>", false}};
     int ok_good = 0, ok_bad = 0;
     std::string why;
-    for (const auto &d : good)
+    for (const auto &[d, valid] : texts)
       if (ts) {
         const auto w = text::walk_xgrammar(*ts, tok.encode(d));
-        if (w.first_rejected < 0) ++ok_good;
-        else why += " [good rejected at " + std::to_string(w.first_rejected) + ": " + d.substr(0, 40) + "]";
-      }
-    for (const auto &d : bad)
-      if (ts) {
-        const auto w = text::walk_xgrammar(*ts, tok.encode(d));
-        if (w.first_rejected >= 0) ++ok_bad;
-        else why += " [bad accepted: " + d.substr(0, 60) + "]";
+        if ((w.first_rejected < 0) == valid) ++(valid ? ok_good : ok_bad);
+        else why += std::string(valid ? " [valid refused at " + std::to_string(w.first_rejected) : " [malformed accepted") + ": " + d.substr(0, 60) + "]";
       }
     expect(ts && ok_good == 3 && ok_bad == 4, label + ": tool-call tag: " + std::to_string(ok_good) + "/3 valid texts and calls walk, " + std::to_string(ok_bad) +
                                                   "/4 malformed calls refused (unknown tool, wrong type, missing parameter, unknown parameter)" + (ts ? why : " [" + terr + "]"));
@@ -5483,18 +5466,12 @@ void test_prefix_mark(const std::string &tokdir, const char *format = "qwen38") 
     got = rec.got;
     heads = rec.heads;
   }
-  {  // the head mark: the second <|im_start|> when the prompt starts with a system block (the request's own, or the one the
-     // template renders when the request has none); none on a completion
-    const int32_t ims0 = tok.token_id("<|im_start|>");
-    // the first header that is not a system turn (the template may render more than one system turn first)
+  {  // the head mark: where "<|im_start|>user" first starts when the prompt starts with a system block (the request's own,
+     // or the one the template renders when the request has none); none on a completion
+    const std::vector<int32_t> user_header = tok.encode("<|im_start|>user");
     auto first_other = [&](const std::vector<int32_t> &pr) {
-      for (size_t i = 1; i < pr.size(); ++i)
-        if (pr[i] == ims0) {
-          std::string role;
-          for (size_t k = i + 1; k < pr.size() && k < i + 9 && role.size() < 6; ++k) tok.decode_piece(pr[k], role, false);
-          if (role.rfind("system", 0) != 0) return static_cast<int32_t>(i);
-        }
-      return int32_t{-1};
+      const auto it = std::search(pr.begin(), pr.end(), user_header.begin(), user_header.end());
+      return it == pr.end() ? int32_t{-1} : static_cast<int32_t>(it - pr.begin());
     };
     const int32_t want_h = got.size() == 3 ? first_other(got[0].first) : -2, want_d = got.size() == 3 ? first_other(got[2].first) : -2;
     expect(st3 == 200 && heads.size() == 3 && want_h > 0 && heads[0] == want_h && heads[1] == -1 && want_d > 0 && heads[2] == want_d,

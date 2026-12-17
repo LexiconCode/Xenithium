@@ -360,9 +360,8 @@ bool BatchEngine::jump_forward(Req &r) {
     for (int j = 1; j <= n; ++j)
       if (r.tree[static_cast<size_t>(j)] < 0 || r.tree[static_cast<size_t>(j)] >= j) return false;
   }
-  constexpr int kC = 16;  // candidates per draft position (StepModel::draft_cands)
-  const std::vector<int32_t> &cv = m_.draft_cands(r.slot);
-  const int cpos = cfg_.grammar_draft_pick ? static_cast<int>(cv.size()) / kC : 0;
+  const DraftCands cv = m_.draft_cands(r.slot);
+  const int kC = cv.width, cpos = cfg_.grammar_draft_pick ? cv.positions() : 0;
   int rejected = 0, picked = 0;
   bool jf = false;
   // XEN_GRAMMAR_DRAFT_LOG: the first ruled-out draft of a chain (a tree: its first draft), its candidates and which
@@ -373,10 +372,10 @@ bool BatchEngine::jump_forward(Req &r) {
     x.pos = pos;
     x.draft = r.drafts[static_cast<size_t>(pos)];
     x.tree = tree;
-    if (cv.size() >= static_cast<size_t>(pos + 1) * kC) {
+    if (pos < cv.positions()) {
       x.have = true;
-      for (int q = 0; q < kC; ++q) {
-        x.cand[q] = cv[static_cast<size_t>(pos) * kC + static_cast<size_t>(q)];
+      for (int q = 0; q < std::min<int>(kC, static_cast<int>(std::size(x.cand))); ++q) {
+        x.cand[q] = cv.ids[static_cast<size_t>(pos) * kC + static_cast<size_t>(q)];
         if (mask_allows(mk, x.cand[q])) x.allowed |= static_cast<uint16_t>(1u << q);
       }
     }
@@ -397,7 +396,7 @@ bool BatchEngine::jump_forward(Req &r) {
       }
       bool got = false;
       for (int q = 0; i < cpos && q < kC && !got; ++q) {
-        const int32_t x = cv[static_cast<size_t>(i) * kC + static_cast<size_t>(q)];
+        const int32_t x = cv.ids[static_cast<size_t>(i) * kC + static_cast<size_t>(q)];
         got = x >= 0 && x != t && c.try_accept(x);
         if (got) r.drafts[static_cast<size_t>(i)] = x;
       }
@@ -466,7 +465,7 @@ bool BatchEngine::jump_forward(Req &r) {
     } else {  // no node left: a chain of the drafter's best candidates
       r.tree.clear();
       r.drafts.clear();
-      for (int i = 0; i < std::min(n, cpos); ++i) r.drafts.push_back(cv[static_cast<size_t>(i) * kC]);
+      for (int i = 0; i < std::min(n, cpos); ++i) r.drafts.push_back(cv.ids[static_cast<size_t>(i) * kC]);
       if (auto c = r.constraint->clone()) walk(*c, n);
     }
   }
@@ -1971,14 +1970,28 @@ bool BatchEngine::pc_inside(const Req &r) const {
   return cfg_.prefix_inside && m_.snap_inside() && !(r.params.prompt_logprobs >= 0 && !r.resumed);
 }
 
+// The first position past r's prefilled rows where its prefill call must end for a snapshot (-1: none): the shared
+// head's (pc_head) always; where a waiting request continues (share_cut, pc_leader) and the reply cut (pc_cut) unless the
+// model captures those inside a call (pc_inside).
+int64_t BatchEngine::pc_call_cut(const Req &r) const {
+  const int64_t p = static_cast<int64_t>(r.prefilled);
+  int64_t t = -1;
+  auto take = [&](int64_t c) {
+    if (c > p && (t < 0 || c < t)) t = c;
+  };
+  if (!pc_inside(r)) {
+    take(pc_cut(r));
+    take(r.share_cut);
+  }
+  take(pc_head(r));
+  return t;
+}
+
 int BatchEngine::pf_call_rows(const Req &r) const {
   const int64_t p = static_cast<int64_t>(r.prefilled), TN = static_cast<int64_t>(r.prompt.size());
   const int64_t ch = std::max(1, m_.prefill_chunk()), al = std::max(1, m_.snap_align());
   int64_t t = TN;  // the next boundary every run has
-  // a cut the model snapshots inside a call ends no call
-  if (const int64_t a = pc_cut(r); a > p && !pc_inside(r)) t = std::min(t, a);
-  if (const int64_t h = r.share_cut; h > p && !pc_inside(r)) t = std::min(t, h);  // a waiting request continues from there (pc_leader)
-  if (const int64_t hc = pc_head(r); hc > p) t = std::min(t, hc);  // the shared head's snapshot ends a call
+  if (const int64_t c = pc_call_cut(r); c > p) t = std::min(t, c);
   if (const int64_t c_last = (TN - 1) / ch * ch; TN - c_last < al && c_last > p) t = std::min(t, c_last);
   int64_t n = std::min(ch, t - p);
   if (const int64_t rest = t - p - n; rest > 0 && rest < al) n = (t - p - al) / al * al;
@@ -2919,11 +2932,7 @@ void BatchEngine::loop() {
           n = pf_call_rows(q);
         } else {
           const int64_t p = static_cast<int64_t>(q.prefilled);
-          // a call ends where a waiting request continues from (pc_leader), and at the request's cut, unless the model
-          // snapshots inside a call (below)
-          if (const int64_t h = q.share_cut; h > p && h < p + n && !pc_inside(q)) n = static_cast<int>(h - p);
-          if (const int64_t a = pc_cut(q); a > p && a < p + n && !pc_inside(q)) n = static_cast<int>(a - p);
-          if (const int64_t hc = pc_head(q); hc > p && hc < p + n) n = static_cast<int>(hc - p);
+          if (const int64_t c = pc_call_cut(q); c > p && c < p + n) n = static_cast<int>(c - p);
         }
         return n;
         };
