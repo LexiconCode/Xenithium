@@ -56,6 +56,7 @@ class Glm47Chat final : public text::ChatFormat {
 class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
+  bool qwen_xml_tools() const override { return tpl_ == ChatTemplate::qwen38; }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
     std::vector<Message> msgs;
@@ -111,6 +112,7 @@ class Qwen4Chat final : public text::ChatFormat {
  public:
   bool segmented() const override { return true; }
   bool join_tool_parts() const override { return false; }
+  bool qwen_xml_tools() const override { return true; }
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
     std::vector<Message> msgs;

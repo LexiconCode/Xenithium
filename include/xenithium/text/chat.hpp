@@ -126,6 +126,9 @@ class ChatFormat {
   // tool_choice "none": true = the prompt is rendered without the tools (Flint), false = rendered with them (the
   // parser still drops calls).
   virtual bool exclude_tools_on_none() const { return false; }
+  // Tool calls written as Qwen XML (<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>...): the server can
+  // constrain a call the model starts (XEN_TOOL_GRAMMAR, xgrammar's qwen_xml style).
+  virtual bool qwen_xml_tools() const { return false; }
 };
 
 // The chat format of a key (model:Arch:chat_format: the arch id, or a checkpoint family's such as qwen4); nullptr when

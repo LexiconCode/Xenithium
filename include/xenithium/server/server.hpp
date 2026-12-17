@@ -254,6 +254,8 @@ namespace detail {
 std::string constraint_note(const json::Value& schema, bool constrained, bool raw_choice, bool xg_on, int xg_kind, const std::string& xg_source);
 // `messages` with the note added to its system message, or a new system message first
 json::Value with_constraint_note(const json::Value& messages, const std::string& note);
+// the structural tag that constrains a Qwen XML tool call to the offered tools (tool_choice auto, XEN_TOOL_GRAMMAR)
+json::Value tool_grammar_tag(const json::Value& tools, bool parallel_calls);
 }  // namespace detail
 
 }  // namespace xenithium:server

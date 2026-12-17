@@ -3678,6 +3678,38 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
   }
   expect(good == good_total && bad == bad_total, label + ": xgrammar " + std::to_string(good) + "/" + std::to_string(good_total) + " valid documents walk, " +
                                                      std::to_string(bad) + "/" + std::to_string(bad_total) + " invalid refused" + fails);
+  {  // the tool-call tag (XEN_TOOL_GRAMMAR): a Qwen XML call is one of the offered tools with its parameters' types
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"click","parameters":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}}},
+                    {"type":"function","function":{"name":"type_text","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}}])",
+                tools);
+    const json::Value tag = xenithium::server::detail::tool_grammar_tag(tools, true);
+    std::string terr;
+    const auto ts = tag.is_object() ? text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(tag), -1, terr) : nullptr;
+    const char *call = "<tool_call>\n<function=click>\n<parameter=x>\n5\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>";
+    const std::vector<std::string> good = {"Just text.", std::string("Clicking.\n") + call,
+                                           "<tool_call>\n<function=type_text>\n<parameter=text>\nhello world\n</parameter>\n</function>\n</tool_call>"};
+    const std::vector<std::string> bad = {"<tool_call>\n<function=left_click>\n<parameter=x>\n5\n</parameter>\n</function>\n</tool_call>",
+                                          "<tool_call>\n<function=click>\n<parameter=x>\nfive\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>",
+                                          "<tool_call>\n<function=click>\n<parameter=x>\n5\n</parameter>\n</function>\n</tool_call>",
+                                          "<tool_call>\n<function=click>\n<parameter=dx>\n5\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>"};
+    int ok_good = 0, ok_bad = 0;
+    std::string why;
+    for (const auto &d : good)
+      if (ts) {
+        const auto w = text::walk_xgrammar(*ts, tok.encode(d));
+        if (w.first_rejected < 0) ++ok_good;
+        else why += " [good rejected at " + std::to_string(w.first_rejected) + ": " + d.substr(0, 40) + "]";
+      }
+    for (const auto &d : bad)
+      if (ts) {
+        const auto w = text::walk_xgrammar(*ts, tok.encode(d));
+        if (w.first_rejected >= 0) ++ok_bad;
+        else why += " [bad accepted: " + d.substr(0, 60) + "]";
+      }
+    expect(ts && ok_good == 3 && ok_bad == 4, label + ": tool-call tag: " + std::to_string(ok_good) + "/3 valid texts and calls walk, " + std::to_string(ok_bad) +
+                                                  "/4 malformed calls refused (unknown tool, wrong type, missing parameter, unknown parameter)" + (ts ? why : " [" + terr + "]"));
+  }
   {  // errors are messages, not crashes
     std::string e1, e2, e3;
     const bool r1 = !text::compile_xgrammar_constraint(*xv, K::regex, "(ab", -1, e1);

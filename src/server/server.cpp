@@ -125,6 +125,49 @@ json::Value with_constraint_note(const json::Value& messages, const std::string&
   return out;
 }
 
+// tool_choice auto with Qwen XML tool calls: the structural tag of xgrammar's qwen_3_5 builtin (builtin_structural_tag.py).
+// Text is free; once the model writes "<tool_call>\n<function=" the call is one of the offered tools' names, then that
+// tool's parameters (qwen_xml: a string raw, anything else as JSON) with their schema's names, types and required set.
+json::Value tool_grammar_tag(const json::Value& tools, bool parallel_calls) {
+  using Value = json::Value;
+  Value tags = Value::array();
+  for (const Value& t : tools.arr) {
+    const Value* f = t.get_object("function");
+    const std::string* name = f ? f->get_string("name") : nullptr;
+    if (!name) continue;
+    Value params = f->get("parameters") && f->get("parameters")->is_object() ? *f->get("parameters") : Value::object();
+    if (params.obj.empty()) {
+      params.set("type", Value::string("object"));
+      params.set("properties", Value::object());
+    }
+    Value content = Value::object();
+    content.set("type", Value::string("json_schema"));
+    content.set("json_schema", params);
+    content.set("style", Value::string("qwen_xml"));
+    Value tag = Value::object();
+    tag.set("type", Value::string("tag"));
+    tag.set("begin", Value::string("<tool_call>\n<function=" + *name + ">\n"));
+    tag.set("content", content);
+    tag.set("end", Value::string("\n</function>\n</tool_call>"));
+    tags.push(std::move(tag));
+  }
+  if (tags.arr.empty()) return Value();
+  Value trig = Value::array(), ex = Value::array();
+  trig.push(Value::string("<tool_call>\n<function="));
+  ex.push(Value::string("<think>"));
+  ex.push(Value::string("</think>"));
+  Value fmt = Value::object();
+  fmt.set("type", Value::string("triggered_tags"));
+  fmt.set("triggers", trig);
+  fmt.set("tags", tags);
+  fmt.set("excludes", ex);
+  fmt.set("stop_after_first", Value::boolean(!parallel_calls));
+  Value out = Value::object();
+  out.set("type", Value::string("structural_tag"));
+  out.set("format", fmt);
+  return out;
+}
+
 }  // namespace detail
 
 namespace {
@@ -2678,6 +2721,21 @@ struct Server::Impl final : core::EventSink {
         }
         constrained = true;
         raw_choice = false;
+      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && chat_fmt->qwen_xml_tools() &&
+                 text::xgrammar_available()) {
+        // tool_choice auto (XEN_TOOL_GRAMMAR, or the request's tool_grammar): a call the model starts is one of the
+        // offered tools with its parameters' names and types (detail::tool_grammar_tag); text and reasoning stay free
+        static const bool by_default = util::env_is_one("XEN_TOOL_GRAMMAR");
+        bool want = by_default;
+        if (!read_bool(r, "tool_grammar", want, err)) return send_error(err);
+        if (want)
+          if (const Value tag = detail::tool_grammar_tag(*tools, parallel_calls); tag.is_object()) {
+            xg.on = true;
+            xg.kind = text::XgrammarKind::structural_tag;
+            xg.source = json::dump(tag);
+            xg.param = "tools";
+            constrained = true;
+          }
       }
     } else {
       const Value* pv = r.get("prompt");
