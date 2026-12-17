@@ -112,7 +112,11 @@ bool resolve_token_names(json::Value &v, const Tokenizer &tok, const std::vector
         err = "token \"" + x.str + "\" is not in the vocabulary";
         return false;
       }
-    } else if (x.is_number()) {
+    } else if (x.is_number()) {  // an id: an integer in [0, vocabulary) (a cast of anything else is undefined)
+      if (!x.is_int() || x.num < 0 || x.num >= static_cast<double>(tok.vocab_size())) {
+        err = "token id " + (x.str.empty() ? json::dump(x) : x.str) + " must be an integer in [0, " + std::to_string(tok.vocab_size()) + ")";
+        return false;
+      }
       id = static_cast<int32_t>(x.num);
       name = std::to_string(id);
     } else {
