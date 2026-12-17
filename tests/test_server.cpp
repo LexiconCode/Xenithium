@@ -1943,6 +1943,9 @@ void test_jump_forward() {
   expect(s1.jf_steps == 0 && s2.jf_steps > 0 && s2.jf_accepted_tokens > 0 && s3.jf_accepted_tokens > 0 && s4.jf_accepted_tokens > 0,
          "jump-forward: forced drafts verified and accepted (chain " + std::to_string(s2.jf_accepted_tokens) + " tokens in " + std::to_string(s2.jf_steps) +
              " steps, tree " + std::to_string(s3.jf_accepted_tokens) + ", candidates " + std::to_string(s4.jf_accepted_tokens) + "; off: " + std::to_string(s1.jf_steps) + ")");
+  expect(s1.grammar_rejected_steps > 0 && s1.grammar_rejected_drafts >= s1.grammar_rejected_steps && s2.grammar_rejected_steps > 0,
+         "jump-forward: drafts the grammar rules out are counted, with it off too (off: " + std::to_string(s1.grammar_rejected_steps) + " steps, " +
+             std::to_string(s1.grammar_rejected_drafts) + " drafts; on: " + std::to_string(s2.grammar_rejected_steps) + " steps)");
   expect(s2.spec_accepted_tokens > s1.spec_accepted_tokens,
          "jump-forward: more accepted drafts than the drafter alone (" + std::to_string(s2.spec_accepted_tokens) + " vs " + std::to_string(s1.spec_accepted_tokens) + ")");
 }

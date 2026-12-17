@@ -335,19 +335,47 @@ std::pair<double, double> BatchEngine::pf_fit() const {
   return {a, b};
 }
 
-// Jump-forward: the request's grammar forces its next tokens and the drafter's first draft is not allowed there ->
-// the forced tokens are the drafts (a chain, at most as many rows as the drafter's drafts: the step's layout holds).
-// An allowed first draft stays: it is the model's own split of the forced text more often than the grammar's longest
-// tokens are (measured: forced drafts in place of allowed ones were accepted 77 times in 470 steps).
+// The drafts against the request's grammar: the first one it does not allow (a chain: walked on a copy of the
+// constraint; a tree: its first draft only) cannot be accepted, nor can any after it on its path. Counted
+// (grammar_rejected_*). Jump-forward then puts the grammar's forced tokens from that point in those rows, when it forces
+// any (a chain, at most as many rows as the drafter's drafts: the step's layout holds). An allowed draft stays: it is
+// the model's own split of the forced text more often than the grammar's longest tokens are (measured: forced drafts
+// in place of allowed ones were accepted 77 times in 470 steps). r.jf_from = the first forced row's draft index.
 bool BatchEngine::jump_forward(Req &r) {
-  if (!cfg_.jump_forward || !r.constraint || r.drafts.empty() || r.lk_used) return false;
-  if (const uint64_t *al = r.constraint->allowed(); !al || ((al[static_cast<size_t>(r.drafts[0]) >> 6] >> (r.drafts[0] & 63)) & 1)) return false;
+  r.jf_from = 0;
+  if (!r.constraint || r.drafts.empty() || r.lk_used) return false;
+  const uint64_t *al = r.constraint->allowed();  // null: this position is free (or before </think>); a later one may not be
+  auto ok = [](const uint64_t *m, int32_t t) { return !m || ((m[static_cast<size_t>(t) >> 6] >> (t & 63)) & 1); };
+  const int n = static_cast<int>(r.drafts.size());
+  int bad = -1;
+  std::unique_ptr<TokenConstraint> c;
+  if (!ok(al, r.drafts[0])) {
+    bad = 0;
+  } else if (r.tree.empty() && n > 1 && (c = r.constraint->clone())) {
+    c->accept(r.drafts[0]);
+    for (int i = 1; i < n; ++i) {
+      if (!ok(c->allowed(), r.drafts[static_cast<size_t>(i)])) {
+        bad = i;
+        break;
+      }
+      c->accept(r.drafts[static_cast<size_t>(i)]);
+    }
+  }
+  if (bad < 0) return false;
+  {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.grammar_rejected_steps++;
+    stats_.grammar_rejected_drafts += static_cast<uint64_t>(r.tree.empty() ? n - bad : n);  // a tree: every node under its root
+  }
+  if (!cfg_.jump_forward) return false;
   std::vector<int32_t> f;
-  r.constraint->forced(f, static_cast<int>(r.drafts.size()));
-  if (f.empty() || f[0] == r.drafts[0]) return false;
-  r.drafts = std::move(f);
+  (bad == 0 ? r.constraint.get() : c.get())->forced(f, n - bad);
+  if (f.empty()) return false;
+  r.drafts.resize(static_cast<size_t>(bad));
+  r.drafts.insert(r.drafts.end(), f.begin(), f.end());
   r.tree.clear();
   r.conf.clear();
+  r.jf_from = bad;
   return true;
 }
 
@@ -1079,18 +1107,18 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       stats_.lookup_steps++;
       stats_.lookup_accepted_tokens += static_cast<uint64_t>(std::min(accepted, rk - 1));
     }
-    if (rk > 1 && r.jf_used) {
+    if (rk > 1 && r.jf_used) {  // the forced drafts accepted (those from jf_from on; the drafter's before them are its own)
       const int accepted = confirmed(k);
       std::lock_guard<std::mutex> lk(stats_mu_);
       stats_.jf_steps++;
-      stats_.jf_accepted_tokens += static_cast<uint64_t>(std::min(accepted, rk - 1));
+      stats_.jf_accepted_tokens += static_cast<uint64_t>(std::max(0, std::min(accepted, rk - 1) - r.jf_from));
     }
     r.lk_used = lk_step && fin[static_cast<size_t>(k)] == Finish::none;
     if (r.lk_used) r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
     else r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
     r.tree = r.lk_used ? std::vector<int>{} : m_.draft_parents(r.slot);
     r.conf = cfg_.conf_rows && !r.lk_used && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
-    r.jf_used = fin[static_cast<size_t>(k)] == Finish::none && jump_forward(r);
+    r.jf_used = false;
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
       Event &e = evs[static_cast<size_t>(k)];
       e.finish = fin[static_cast<size_t>(k)];
@@ -1098,6 +1126,11 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       done.push_back({i, fin[static_cast<size_t>(k)]});
     }
   }
+  // the next drafts against the grammars (jump_forward), each request on its own thread
+  parallel(static_cast<size_t>(N), [&](size_t k) {
+    Req &r = *active_[dec[k]];
+    if (fin[k] == Finish::none && r.constraint) r.jf_used = jump_forward(r);
+  });
   const bool recorded = m_.step_recorded();  // a step that recorded a graph is not timed
   if (uneq && N <= kSeqMax && rows <= kHetRows && !recorded) {  // the verify per (sequences, rows), the accept per drafts after
     const double pass = std::chrono::duration<double, std::milli>(t_acc1 - t_acc0).count();

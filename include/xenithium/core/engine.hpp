@@ -227,6 +227,9 @@ struct Stats {
   uint64_t lookup_steps = 0, lookup_accepted_tokens = 0;
   // Jump-forward (BatchConfig::jump_forward): steps whose drafts were a grammar's forced tokens, and those accepted.
   uint64_t jf_steps = 0, jf_accepted_tokens = 0;
+  // Drafts the request's grammar rules out (BatchEngine::jump_forward): steps with one, and the drafts from the first
+  // such one to the end of the chain (a tree: all its drafts) - rows verified for nothing unless jump-forward fills them.
+  uint64_t grammar_rejected_steps = 0, grammar_rejected_drafts = 0;
   uint64_t prompt_tokens = 0;
   uint64_t generation_tokens = 0;
   uint64_t requests_finished = 0;

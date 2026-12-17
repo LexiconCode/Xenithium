@@ -1995,6 +1995,10 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:jump_forward_steps_total", "counter", "Steps whose drafts were a grammar's forced tokens.", static_cast<double>(st.jf_steps));
     metric("xenithium:jump_forward_accepted_tokens_total", "counter", "Accepted forced (jump-forward) draft tokens.",
            static_cast<double>(st.jf_accepted_tokens));
+    metric("xenithium:grammar_rejected_draft_steps_total", "counter", "Steps with a draft the request's grammar rules out.",
+           static_cast<double>(st.grammar_rejected_steps));
+    metric("xenithium:grammar_rejected_drafts_total", "counter", "Drafts from the first one a grammar rules out to the end of its chain.",
+           static_cast<double>(st.grammar_rejected_drafts));
     {  // per draft position: [i] / [i - 1] is position i's conditional acceptance
       const char* name = "vllm:spec_decode_num_accepted_tokens_per_pos_total";
       s += "# HELP ";

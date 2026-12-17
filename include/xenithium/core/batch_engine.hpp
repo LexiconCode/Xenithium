@@ -573,7 +573,8 @@ class BatchEngine final : public Engine {
     std::deque<std::pair<size_t, std::vector<int32_t>>> lk_pend;
     float lk_yield = 1.f, df_yield = 4.f;
     bool lk_used = false;
-    bool jf_used = false;
+    bool jf_used = false;  // the drafts from jf_from on are the grammar's forced tokens (jump_forward)
+    int jf_from = 0;
     // how often its allowed candidates could not decide a row (an average: a miss counts 1); above kCandMiss the
     // request asks for full rows, with a step on candidates every kCandProbe to see whether that changed
     mutable float cand_miss = 0.0f;
