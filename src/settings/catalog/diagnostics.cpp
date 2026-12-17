@@ -103,7 +103,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "Takes: - a little decode speed (a 40 KB copy every four steps)."},
     {.key = "XEN_CONSTRAINT_IN_PROMPT", .label = "Tell the model the output format", .group = Group::diagnostics, .kind = Kind::toggle,
-     .value_hint = "0|1", .delivery = Delivery::environment,
+     .bounds = {.empty_ok = true}, .value_hint = "0|1", .delivery = Delivery::environment,
      .brief = "Structured output (response_format, guided_json / regex / grammar / choice): 1 adds one system line naming the schema, "
          "pattern, grammar or choices, as OpenAI's structured outputs show the model its schema. The grammar still enforces the format; "
          "the model just knows it in advance, so it writes the fields in the schema's order, with its types and formats, instead of being "

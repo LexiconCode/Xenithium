@@ -169,7 +169,7 @@
 {"key":"XEN_HC_DEC_KS","flag":"","group":"diagnostics","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
 {"key":"XEN_GDN_DEC_KS","flag":"","group":"diagnostics","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
 {"key":"XEN_EXPERT_STATS","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["expert_tiering"],"output":"same","hidden":true},
-{"key":"XEN_CONSTRAINT_IN_PROMPT","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{},"delivery":"environment","needs":[],"output":"same","hidden":false},
+{"key":"XEN_CONSTRAINT_IN_PROMPT","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":false},
 {"key":"XEN_GRAMMAR_DRAFT_LOG","flag":"","group":"diagnostics","kind":"path","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
 {"key":"XEN_DRAFT_GRAPHS","flag":"","group":"diagnostics","kind":"integer","default":"","bounds":{"lo":4,"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
 {"key":"XEN_STEP_GRAPHS_MAX","flag":"","group":"diagnostics","kind":"integer","default":"","bounds":{"lo":4,"empty_ok":true},"delivery":"environment","needs":["dense_step"],"output":"same","hidden":true},
