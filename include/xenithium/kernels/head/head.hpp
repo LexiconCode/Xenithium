@@ -109,7 +109,7 @@ sycl::event head_select_tiles(sycl::queue &q, const float *logits, int ld, int r
 // select_event (optional) receives the selection's last launch.
 // mask (optional): per row and tile the 16 bits of its allowed columns (bit j = column t x 16 + j; row stride mask_ld
 // tiles, part p's tiles at p x n / P / 16); a masked tile's key is its best ALLOWED value (bf16-rounded), a tile with
-// none allowed has no key (after every other). The values gathered are still the tile's 16 raw logits.
+// none allowed the lowest key (after every other; ties to the lowest tile). The values gathered are still the tile's 16 raw logits.
 sycl::event head_cand_tiles(sycl::queue &q, const float *logits, int ld, int rows, int n, int T, void *scratch, int32_t *tiles, float *vals,
                             sycl::event *select_event = nullptr, const uint16_t *mask = nullptr, int mask_ld = 0);
 

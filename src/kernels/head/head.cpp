@@ -266,7 +266,11 @@ sycl::event select_part(sycl::queue &q, const float *logits, int ld, int rows, i
         const float mx = sycl::fmax(sycl::fmax(m.x(), m.y()), sycl::fmax(m.z(), m.w()));
         if constexpr (BF16) key = tile_key_bf16(mx);
         else key = float_key(mx);
-      } else if (mb != 0) {  // the best allowed column (a tile with none: no key)
+      } else if (mb == 0) {
+        // nothing allowed: the lowest key there is, below every allowed value's (-inf's is 0x7f), but a key: sg_topk
+        // needs T keyed tiles (key 0 = none, a row with fewer would leave tile slots unwritten)
+        key = 1u;
+      } else {  // the best allowed column
         float mx = -INFINITY;
 #pragma unroll
         for (int q4 = 0; q4 < 4; ++q4) {
@@ -278,6 +282,7 @@ sycl::event select_part(sycl::queue &q, const float *logits, int ld, int rows, i
         }
         if constexpr (BF16) key = tile_key_bf16(mx);
         else key = float_key(mx);
+        key = sycl::max(key, 1u);  // a NaN-only tile (key 0) keeps a key too
       }
       keys[r * NT + t] = key;
     }
@@ -379,8 +384,8 @@ void head_cand_ref(const float *row, int n, int T, int32_t *tiles, const uint16_
     std::vector<std::pair<uint32_t, int>> km(static_cast<size_t>(NT));
     for (int t = 0; t < NT; ++t) {
       const uint32_t mb = mask ? mask[static_cast<size_t>(p) * NT + t] : 0xffffu;
-      if (mb == 0) {  // nothing allowed: no key
-        km[static_cast<size_t>(t)] = {0u, t};
+      if (mb == 0) {  // nothing allowed: key 1, below every allowed value (head_cand_tiles)
+        km[static_cast<size_t>(t)] = {1u, t};
         continue;
       }
       float m = -std::numeric_limits<float>::infinity();
