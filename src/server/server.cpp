@@ -776,6 +776,7 @@ struct Server::Impl final : core::EventSink {
   // shared by schema text (and the token they start after), up to 64.
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
+  std::unordered_map<std::string, std::string> failed_specs;  // key -> the compile's error (the same source fails the same way)
   int32_t think_end = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
@@ -833,6 +834,10 @@ struct Server::Impl final : core::EventSink {
                                                           std::string& err) {
     std::unique_lock<std::mutex> lk(spec_mu);
     if (const auto it = specs.find(key); it != specs.end()) return it->second;
+    if (const auto it = failed_specs.find(key); it != failed_specs.end()) {
+      err = it->second;
+      return nullptr;
+    }
     if (const auto it = compiling.find(key); it != compiling.end()) {
       const auto slot = it->second;
       spec_cv.wait(lk, [&] { return slot->done; });
@@ -859,6 +864,9 @@ struct Server::Impl final : core::EventSink {
     if (spec) {
       if (specs.size() >= 64) specs.clear();
       specs.emplace(std::move(key), spec);
+    } else if (e.find("bad_alloc") == std::string::npos) {  // out of memory may pass: compiled again next time
+      if (failed_specs.size() >= 64) failed_specs.clear();
+      failed_specs.emplace(std::move(key), e);
     }
     spec_cv.notify_all();
     if (!spec) err = e;
@@ -2640,15 +2648,7 @@ struct Server::Impl final : core::EventSink {
       if (tools_on && (choice_mode == "function" || choice_mode == "required")) {
         if (constrained)
           return send_error({400, "tool_choice \"" + choice_mode + "\" cannot be combined with response_format / guided decoding", "BadRequestError", "tool_choice"});
-        auto params_of = [](const Value& t) {
-          const Value* f = t.get_object("function");
-          const Value* ps = f ? f->get("parameters") : nullptr;
-          if (ps && ps->is_object()) return *ps;
-          Value o = Value::object();
-          o.set("type", Value::string("object"));
-          o.set("properties", Value::object());
-          return o;
-        };
+        const auto params_of = text::tool_arguments_schema;
         if (choice_mode == "function") {
           forced = 1;
           forced_name = choice_name;

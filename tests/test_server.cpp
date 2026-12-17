@@ -1183,6 +1183,8 @@ class FakeModel final : public core::StepModel {
   // cands = draft_cands: the target's 16 best tokens at each draft position (the DFlash drafter's top-16)
   bool cands = false;
   std::vector<std::vector<int32_t>> cands_;
+  int want_on = 0, want_off = 0;  // want_draft_cands calls
+  void want_draft_cands(int, bool on) override { ++(on ? want_on : want_off); }
   core::DraftCands draft_cands(int s) const override {
     if (!cands || static_cast<size_t>(s) >= cands_.size()) return {};
     return {cands_[static_cast<size_t>(s)], 16};
@@ -1965,6 +1967,7 @@ struct ConstrainedRun {
   std::map<uint64_t, std::vector<int32_t>> toks;
   core::Stats st;
   int errors = 0;
+  int want_on = 0, want_off = 0;  // the engine's want_draft_cands calls
 };
 ConstrainedRun run_constrained(uint64_t seed0, int prompt0, const std::function<std::shared_ptr<core::ConstraintSpec>()> &spec,
                                const std::function<void(FakeModel &)> &fm_setup, const std::function<void(core::BatchConfig &)> &bc_setup) {
@@ -1996,6 +1999,7 @@ ConstrainedRun run_constrained(uint64_t seed0, int prompt0, const std::function<
   e.stop();
   out.toks = c.toks;
   out.errors = fm.errors;
+  out.want_on = fm.want_on, out.want_off = fm.want_off;
   return out;
 }
 
@@ -2075,6 +2079,10 @@ void test_grammar_draft_pick() {
              s2.spec_accepted_tokens > s1.spec_accepted_tokens,
          "grammar draft pick: ruled-out drafts replaced by the best allowed candidate (" + std::to_string(s2.grammar_picked_drafts) +
              " picks), accepted draft tokens " + std::to_string(s1.spec_accepted_tokens) + " -> " + std::to_string(s2.spec_accepted_tokens));
+  expect(chain.want_on > 0 && chain.want_off == 0 && off.want_on == 0 && off.want_off > 0,
+         "grammar draft pick: the drafter keeps candidates for constrained requests only when picks read them (on " +
+             std::to_string(chain.want_on) + " / " + std::to_string(chain.want_off) + ", picks off " + std::to_string(off.want_on) + " / " +
+             std::to_string(off.want_off) + ")");
   expect(s1.grammar_trimmed_drafts > 0 && s3.grammar_trimmed_drafts > 0 && s3.grammar_rejected_drafts >= s3.grammar_trimmed_drafts,
          "grammar draft pick: ruled-out rows not verified (chain " + std::to_string(s1.grammar_trimmed_drafts) + ", tree " +
              std::to_string(s3.grammar_trimmed_drafts) + " of " + std::to_string(s3.grammar_rejected_drafts) + " dropped nodes)");
@@ -3752,6 +3760,19 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
                     {"type":"function","function":{"name":"type_text","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}}])",
                 tools);
     const json::Value tag = text::open_chat_format("qwen4")->tool_call_grammar(tools, true);
+    {  // a tool's arguments schema: always an object (missing, empty, untyped), a typed one as sent
+      auto schema = [](const char *tool) {
+        json::Value t;
+        json::parse(tool, t);
+        return json::dump(text::tool_arguments_schema(t));
+      };
+      const std::string none = schema(R"({"type":"function","function":{"name":"f"}})"), empty = schema(R"({"function":{"name":"f","parameters":{}}})"),
+                        untyped = schema(R"({"function":{"name":"f","parameters":{"properties":{"a":{"type":"string"}}}}})"),
+                        typed = schema(R"({"function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"string"}}}}})");
+      expect(none == empty && none.find("\"type\":\"object\"") != std::string::npos && untyped.find("\"type\":\"object\"") != std::string::npos &&
+                 typed.find("\"a\"") != std::string::npos,
+             label + ": tool arguments schema: missing / empty / untyped parameters are an object (" + none + " " + untyped + ")");
+    }
     std::string terr;
     const auto ts = tag.is_object() ? text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(tag), -1, terr) : nullptr;
     const char *call = "<tool_call>\n<function=click>\n<parameter=x>\n5\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>";

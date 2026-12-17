@@ -143,6 +143,7 @@ class StepModelAdapter final : public core::StepModel {
   double conf_update_ms(int n, int rows) const override;
   std::vector<float> draft_probs(int slot) const override { return m_.draft_probs(slot); }
   core::DraftCands draft_cands(int slot) const override { return {m_.draft_cands(slot), kernels::kDfTopK}; }
+  void want_draft_cands(int slot, bool on) override { m_.want_draft_cands(slot, on); }
   // Every (rows, segment word) conf_layouts gives at 1..slots streams, for the warm-up to record (Model::record_layout_graphs).
   std::vector<std::pair<int, int>> conf_graph_layouts() const;
   int layout_depth(int n) const override { return m_.mtp_drafts(std::max(1, n)) ? 1 : draft_depth(1); }

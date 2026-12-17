@@ -1014,8 +1014,10 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     if (cands_.empty()) cands_.resize(static_cast<size_t>(opt_.slots));
     const auto *keys = reinterpret_cast<const uint64_t *>(host_ + kKeysOff);
     for (int s = 0; s < ns; ++s) {
-      auto &cv = cands_[static_cast<size_t>(segs[static_cast<size_t>(s)].slot)];
+      const size_t sl = static_cast<size_t>(segs[static_cast<size_t>(s)].slot);
+      auto &cv = cands_[sl];
       cv.clear();
+      if (sl >= want_cands_.size() || !want_cands_[sl]) continue;
       for (int r = 1; r < block_rows; ++r)
         for (int b = 0; b < k::kDfTopK; ++b) {
           int64_t t = k::df_key_index(keys[(static_cast<size_t>(s) * block_rows + r) * k::kDfTopK + b]);

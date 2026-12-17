@@ -47,6 +47,11 @@ struct PromptSegment {
 
 class Tokenizer;  // xenithium/text/tokenizer.hpp
 
+// A tool's (an OpenAI tools item) arguments schema for a grammar, from its function.parameters: arguments are a JSON
+// object, so a missing, non-object or empty schema is any object with no named parameters, and one without a top-level
+// type gets "object". The tool-call grammar and tool_choice named / required use it.
+json::Value tool_arguments_schema(const json::Value &tool);
+
 // A rendered prompt's ids: each segment tokenized on its own (special: Tokenizer::encode, else encode_data), the ids
 // concatenated. The server, the bake's calibration and the chat test read render_segments through it.
 std::vector<int32_t> encode_segments(const Tokenizer &tok, std::span<const PromptSegment> segments);

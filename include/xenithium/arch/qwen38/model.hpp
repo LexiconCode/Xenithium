@@ -713,6 +713,9 @@ class Model {
     static const std::vector<int32_t> none;
     return dflash_ ? dflash_->draft_cands(slot) : none;
   }
+  void want_draft_cands(int slot, bool on) {
+    if (dflash_) dflash_->want_draft_cands(slot, on);
+  }
   // Whether verify_batch of these slots with these rows each (in step order) would replay a recorded step graph now:
   // the key it would take (rows, segment word, parities, bound bucket) is in the graph cache. No graph is recorded.
   [[nodiscard]] bool verify_replays(std::span<const int> seg_slots, std::span<const int> rows) const;

@@ -239,6 +239,12 @@ class DFlash {
     return slot >= 0 && static_cast<size_t>(slot) < cands_.size() ? cands_[static_cast<size_t>(slot)] : none;
   }
   void keep_draft_cands(bool on) { keep_cands_ = on; }
+  // per slot, set before each pass: only the slots that want them decode their candidates (the rest keep none)
+  void want_draft_cands(int slot, bool on) {
+    if (slot < 0) return;
+    if (want_cands_.size() <= static_cast<size_t>(slot)) want_cands_.resize(static_cast<size_t>(slot) + 1, 0);
+    want_cands_[static_cast<size_t>(slot)] = on;
+  }
   void set_tree(int budget, double cut, int seqs = 1) {
     opt_.tree = budget;
     opt_.tree_cut = cut;
@@ -362,6 +368,7 @@ class DFlash {
   bool keep_probs_ = false;                // (keep_draft_probs)
   std::vector<std::vector<int32_t>> cands_;  // per slot (draft_cands)
   bool keep_cands_ = false;
+  std::vector<char> want_cands_;  // per slot (want_draft_cands)
   Fabric &fab_;
   std::string dir_;
   DFlashConfig cfg_;

@@ -483,6 +483,12 @@ bool BatchEngine::jump_forward(Req &r) {
 }
 
 
+// A constrained request past its wait (a thinking chat's </think>) when picks or the draft log read the candidates. A
+// request whose reasoning ends inside this step gets them from the next pass on (a step without them trims instead).
+bool BatchEngine::wants_draft_cands(const Req &r) const {
+  return r.constraint && r.constraint->waiting_for() < 0 && (cfg_.grammar_draft_pick || draft_log_);
+}
+
 bool BatchEngine::is_stop(const Req &r, int32_t tok) const {
   const auto &st = r.params.stop_token_ids;
   if (std::find(st.begin(), st.end(), tok) != st.end()) return true;
@@ -1188,6 +1194,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     const Req &r = *active_[dec[static_cast<size_t>(k)]];
     const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
     m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
+    m_.want_draft_cands(r.slot, wants_draft_cands(r));
   }
   {  // the going requests' tokens go to the client here, before the drafter pass below
     std::vector<Event> now;
@@ -2818,6 +2825,7 @@ void BatchEngine::loop() {
             for (const auto &q : active_) dec_n += q->prefilled == q->prompt.size();
             const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
             m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
+            m_.want_draft_cands(r.slot, wants_draft_cands(r));
             r.drafts = m_.first_drafts(r.slot, pk[0].tok, m_.draft_depth(std::max(1, dec_n)), std::max(1, dec_n));
             r.tree = m_.draft_parents(r.slot);
             r.conf = cfg_.conf_rows && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};

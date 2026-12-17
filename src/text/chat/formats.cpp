@@ -58,15 +58,9 @@ Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls) {
     const Value *f = t.get_object("function");
     const std::string *name = f ? f->get_string("name") : nullptr;
     if (!name) continue;
-    const Value *given = f->get("parameters");
-    Value params = given && given->is_object() ? *given : Value::object();
-    if (params.obj.empty()) {
-      params.set("type", Value::string("object"));
-      params.set("properties", Value::object());
-    }
     Value content = Value::object();
     content.set("type", Value::string("json_schema"));
-    content.set("json_schema", std::move(params));
+    content.set("json_schema", text::tool_arguments_schema(t));
     content.set("style", Value::string("qwen_xml"));
     Value tag = Value::object();
     tag.set("type", Value::string("tag"));
@@ -352,6 +346,15 @@ class JinjaChat final : public text::ChatFormat {
 std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> base, std::shared_ptr<const jinja::Template> tpl, json::Value globals,
                                                    bool keep_developer) {
   return std::make_unique<JinjaChat>(std::move(base), std::move(tpl), std::move(globals), keep_developer);
+}
+
+Value tool_arguments_schema(const Value &tool) {
+  const Value *f = tool.get_object("function");
+  const Value *given = f ? f->get("parameters") : nullptr;
+  Value s = given && given->is_object() ? *given : Value::object();
+  if (s.obj.empty()) s.set("properties", Value::object());
+  if (!s.get("type")) s.set("type", Value::string("object"));
+  return s;
 }
 
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {
