@@ -51,6 +51,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <cstdio>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -203,6 +204,9 @@ class StepModel {
   virtual bool conf_replays(std::span<const int> slots, std::span<const int> rows) const { (void)slots, (void)rows; return false; }
   virtual double conf_update_ms(int sequences, int rows) const { (void)sequences, (void)rows; return 0; }
   virtual std::vector<float> draft_probs(int slot) const { (void)slot; return {}; }
+  // Diagnostic (XEN_GRAMMAR_DRAFT_LOG): each of the slot's last draft rows' 16 drafter candidates, best first (empty:
+  // unknown).
+  virtual std::vector<int32_t> draft_cands(int slot) const { (void)slot; return {}; }
   // KV positions one decode step of a sequence at draft depth d writes past its position (the verify rows and the drafter
   // passes after it, up to the next drafts; d 0: the one row). Default: the MTP drafter's.
   virtual int64_t kv_ahead(int depth) const { return depth > 0 ? 2 + 2 * static_cast<int64_t>(depth) : 1; }
@@ -575,6 +579,15 @@ class BatchEngine final : public Engine {
     bool lk_used = false;
     bool jf_used = false;  // the drafts from jf_from on are the grammar's forced tokens (jump_forward)
     int jf_from = 0;
+    // XEN_GRAMMAR_DRAFT_LOG: the step's first draft the grammar rules out (pos -1: none), its drafter candidates and
+    // which of them the grammar allows there; logged with the target's token at that position after the verify
+    struct Rejected {
+      int pos = -1, forced = 0;
+      int32_t draft = -1;
+      int32_t cand[16] = {};
+      uint16_t allowed = 0;
+      bool have = false, tree = false;
+    } rej;
     // how often its allowed candidates could not decide a row (an average: a miss counts 1); above kCandMiss the
     // request asks for full rows, with a step on candidates every kCandProbe to see whether that changed
     mutable float cand_miss = 0.0f;
@@ -774,6 +787,7 @@ class BatchEngine final : public Engine {
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;
+  std::FILE *draft_log_ = nullptr;  // XEN_GRAMMAR_DRAFT_LOG (Req::rej)
   Stats stats_;
   LoopClock loop_clock_;              // under stats_mu_
   std::vector<SlotInfo> slots_pub_;  // under stats_mu_: the active requests as of the last loop

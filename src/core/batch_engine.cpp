@@ -116,6 +116,10 @@ struct BatchEngine::Pool {
 };
 
 BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(cfg)) {
+  if (const auto p = util::env_text("XEN_GRAMMAR_DRAFT_LOG"); p && !p->empty()) {
+    draft_log_ = std::fopen(std::string(*p).c_str(), "a");
+    if (!draft_log_) std::fprintf(stderr, "engine: XEN_GRAMMAR_DRAFT_LOG %s cannot be opened: no draft log\n", std::string(*p).c_str());
+  }
   if (cfg_.model.max_model_len <= 0 || cfg_.model.max_model_len > m_.capacity())
     cfg_.model.max_model_len = static_cast<int32_t>(m_.capacity());
   cfg_.model.prompt_logprobs = m_.prompt_logprobs();
@@ -150,6 +154,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
 
 BatchEngine::~BatchEngine() {
   stop();
+  if (draft_log_) std::fclose(draft_log_);
   // the prefix cache's snapshots go back to the model (a later engine over the same model would
   // otherwise find its snapshot pool held by this one's)
   if (pc_on_)
@@ -362,6 +367,25 @@ bool BatchEngine::jump_forward(Req &r) {
     }
   }
   if (bad < 0) return false;
+  if (draft_log_) {  // the candidates at the first ruled-out draft, and which the grammar allows there
+    const uint64_t *mk = bad == 0 ? al : c->allowed();
+    const auto cv = m_.draft_cands(r.slot);
+    auto &x = r.rej;
+    x = {};
+    x.pos = bad;
+    x.draft = r.drafts[static_cast<size_t>(bad)];
+    x.tree = !r.tree.empty();
+    if (cv.size() >= static_cast<size_t>(bad + 1) * 16) {
+      x.have = true;
+      for (int b = 0; b < 16; ++b) {
+        x.cand[b] = cv[static_cast<size_t>(bad) * 16 + static_cast<size_t>(b)];
+        if (ok(mk, x.cand[b])) x.allowed |= static_cast<uint16_t>(1u << b);
+      }
+    }
+    std::vector<int32_t> f;
+    (bad == 0 ? r.constraint.get() : c.get())->forced(f, 4);
+    x.forced = static_cast<int>(f.size());
+  }
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.grammar_rejected_steps++;
@@ -1106,6 +1130,26 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       std::lock_guard<std::mutex> lk(stats_mu_);
       stats_.lookup_steps++;
       stats_.lookup_accepted_tokens += static_cast<uint64_t>(std::min(accepted, rk - 1));
+    }
+    if (draft_log_ && r.rej.pos >= 0) {  // the target's token at the logged position, when the verify reached it
+      auto &x = r.rej;
+      const auto &a = acc[static_cast<size_t>(k)];
+      const int accepted = confirmed(k);
+      const bool reached = !r.jf_used && x.pos < a.n && (x.tree ? x.pos == 0 : accepted >= x.pos);
+      const int32_t tgt = reached ? a.next[x.pos] : -1;
+      int rank = -1;
+      for (int b = 0; x.have && b < 16; ++b)
+        if (x.cand[b] == tgt) { rank = b; break; }
+      int best = -1;
+      for (int b = 0; x.have && b < 16; ++b)
+        if ((x.allowed >> b) & 1) { best = b; break; }
+      std::string line = std::format("{{\"id\":{},\"pos\":{},\"tree\":{},\"draft\":{},\"target\":{},\"rank\":{},\"best_allowed\":{},\"allowed\":{},\"forced\":{},\"jf\":{},\"cands\":[",
+                                     r.id, x.pos, x.tree ? 1 : 0, x.draft, tgt, rank, best, std::popcount(x.allowed), x.forced, r.jf_used ? 1 : 0);
+      for (int b = 0; b < (x.have ? 16 : 0); ++b) line += std::format("{}{}", b ? "," : "", x.cand[b]);
+      line += "]}\n";
+      std::fwrite(line.data(), 1, line.size(), draft_log_);
+      std::fflush(draft_log_);
+      x.pos = -1;
     }
     if (rk > 1 && r.jf_used) {  // the forced drafts accepted (those from jf_from on; the drafter's before them are its own)
       const int accepted = confirmed(k);

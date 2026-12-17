@@ -1010,6 +1010,20 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
   for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));
   if (keep_probs_ && rb > 0 && probs_.empty()) probs_.resize(static_cast<size_t>(opt_.slots));
+  if (keep_cands_ && rb > 0) {
+    if (cands_.empty()) cands_.resize(static_cast<size_t>(opt_.slots));
+    const auto *keys = reinterpret_cast<const uint64_t *>(host_ + kKeysOff);
+    for (int s = 0; s < ns; ++s) {
+      auto &cv = cands_[static_cast<size_t>(segs[static_cast<size_t>(s)].slot)];
+      cv.clear();
+      for (int r = 1; r < block_rows; ++r)
+        for (int b = 0; b < k::kDfTopK; ++b) {
+          int64_t t = k::df_key_index(keys[(static_cast<size_t>(s) * block_rows + r) * k::kDfTopK + b]);
+          if (sub_k_ > 0 && t >= sub_k_) t = t - sub_k_ + sub_s0_;
+          cv.push_back(static_cast<int32_t>(t));
+        }
+    }
+  }
   if (rb > 0 && tree > 0) {  // the tree's nodes (join order) as verify rows (preorder), per segment
     for (int s = 0; s < ns; ++s) {
       if (keep_probs_) probs_[static_cast<size_t>(segs[static_cast<size_t>(s)].slot)].clear();

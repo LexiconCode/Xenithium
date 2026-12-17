@@ -709,6 +709,7 @@ class Model {
   // Each of the slot's last DFlash chain drafts' probability under the drafter (arch::DFlash::draft_probs; empty after
   // a tree or without the drafter).
   std::vector<float> draft_probs(int slot) const;
+  std::vector<int32_t> draft_cands(int slot) const { return dflash_ ? dflash_->draft_cands(slot) : std::vector<int32_t>{}; }
   // Whether verify_batch of these slots with these rows each (in step order) would replay a recorded step graph now:
   // the key it would take (rows, segment word, parities, bound bucket) is in the graph cache. No graph is recorded.
   [[nodiscard]] bool verify_replays(std::span<const int> seg_slots, std::span<const int> rows) const;

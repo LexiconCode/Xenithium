@@ -1946,6 +1946,32 @@ void test_jump_forward() {
   expect(s1.grammar_rejected_steps > 0 && s1.grammar_rejected_drafts >= s1.grammar_rejected_steps && s2.grammar_rejected_steps > 0,
          "jump-forward: drafts the grammar rules out are counted, with it off too (off: " + std::to_string(s1.grammar_rejected_steps) + " steps, " +
              std::to_string(s1.grammar_rejected_drafts) + " drafts; on: " + std::to_string(s2.grammar_rejected_steps) + " steps)");
+  {  // XEN_GRAMMAR_DRAFT_LOG: one line per step with a ruled-out draft; the target's token there differs from it
+    const std::string path = "/tmp/xen-test-draft-log." + std::to_string(::getpid());
+    std::remove(path.c_str());
+    ::setenv("XEN_GRAMMAR_DRAFT_LOG", path.c_str(), 1);
+    std::map<uint64_t, std::vector<int32_t>> logged;
+    core::Stats s5;
+    int e5 = 0;
+    run(3, false, 0, false, logged, s5, e5);
+    ::unsetenv("XEN_GRAMMAR_DRAFT_LOG");
+    std::ifstream in(path);
+    int lines = 0, reached = 0, bad = 0;
+    for (std::string l; std::getline(in, l); ++lines) {
+      json::Value j;
+      if (!json::parse(l, j) || !j.get("target") || !j.get("draft")) {
+        ++bad;
+        continue;
+      }
+      const auto tgt = static_cast<int64_t>(j.get("target")->num);
+      if (tgt >= 0) ++reached;
+      if (tgt >= 0 && tgt == static_cast<int64_t>(j.get("draft")->num)) ++bad;
+    }
+    std::remove(path.c_str());
+    expect(logged == plain && e5 == 0 && lines == static_cast<int>(s5.grammar_rejected_steps) && reached > 0 && bad == 0,
+           "jump-forward: the draft log has a line per counted step (" + std::to_string(lines) + ", " + std::to_string(reached) +
+               " reached by the verify), output unchanged");
+  }
   expect(s2.spec_accepted_tokens > s1.spec_accepted_tokens,
          "jump-forward: more accepted drafts than the drafter alone (" + std::to_string(s2.spec_accepted_tokens) + " vs " + std::to_string(s1.spec_accepted_tokens) + ")");
 }
