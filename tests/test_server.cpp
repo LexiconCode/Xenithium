@@ -1750,6 +1750,43 @@ void test_masked_cands() {
   }
 }
 
+// A request whose allowed candidates cannot decide its rows (sampled, top_k 20, a mask with ~10 allowed candidates)
+// goes back to full rows after a few misses, probing candidates now and then: output == full rows, few candidate fetches.
+void test_cand_fallback() {
+  const int V = 4096;
+  std::map<uint64_t, std::vector<int32_t>> out[2];
+  int calls[2] = {}, full[2] = {};
+  for (int v = 0; v < 2; ++v) {
+    FakeModel fm(1, 4096, 16, V);
+    fm.rich = true;
+    fm.depth = 3;
+    fm.cand_T = v ? 32 : 0;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.adaptive_depth = false;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0.8f;
+    p.top_k = 20;
+    p.has_seed = true;
+    p.seed = 9;
+    p.max_tokens = 300;
+    p.ignore_eos = true;
+    p.constraint = std::make_shared<HashMaskSpec>(V, 10, -1);
+    e.submit(1, prompt_of(3, 9), p);
+    c.wait(1, 60);
+    e.stop();
+    out[v] = c.toks;
+    calls[v] = fm.cand_calls, full[v] = fm.logits_calls;
+  }
+  expect(out[0].size() == 1 && out[0] == out[1] && calls[1] > 0 && calls[1] * 5 < full[1],
+         "masked cands: a request its candidates cannot decide reads full rows (== full rows; " + std::to_string(calls[1]) + " candidate fetches, " +
+             std::to_string(full[1]) + " full-row fetches, " + std::to_string(full[0]) + " without candidates)");
+}
+
 // A constraint that forces runs of tokens: of every 6 positions, 2-4 allow one token each (a hash of the history),
 // the rest are free. forced() lists the forced run ahead (or one token less with `short_by`, as xgrammar withholds one).
 class ForcingMask final : public core::TokenConstraint {
@@ -7592,6 +7629,7 @@ int main() {
   test_masked_cands();
   test_masked_trees();
   test_jump_forward();
+  test_cand_fallback();
   test_tree_spec();
   test_early_events();
   test_join_step();

@@ -459,7 +459,7 @@ struct BatchConfig {
   bool lookup_deep = true;
   // Jump-forward: a constrained request whose grammar forces its next tokens (TokenConstraint::forced: a key, a
   // closing bracket, a fixed literal) verifies those as its drafts, instead of the drafter's, when the drafter's first
-  // draft is not the forced one. Lossless: they are drafts, checked like any other.
+  // draft is not allowed there. Lossless: they are drafts, checked like any other.
   bool jump_forward = true;
   // Rows by the drafts' confidence: with a model that offers it (StepModel::conf_layouts), a step's rows go to the
   // drafts most likely accepted - k requests verify b rows, the rest b2 - among a fixed set of layouts whose step
@@ -564,7 +564,11 @@ class BatchEngine final : public Engine {
     std::deque<std::pair<size_t, std::vector<int32_t>>> lk_pend;
     float lk_yield = 1.f, df_yield = 4.f;
     bool lk_used = false;
-    bool jf_used = false;  // the drafts are the grammar's forced tokens (BatchConfig::jump_forward)
+    bool jf_used = false;
+    // how often its allowed candidates could not decide a row (an average: a miss counts 1); above kCandMiss the
+    // request asks for full rows, with a step on candidates every kCandProbe to see whether that changed
+    mutable float cand_miss = 0.0f;
+    mutable uint32_t cand_probe = 0;  // the drafts are the grammar's forced tokens (BatchConfig::jump_forward)
     bool lay_draft = false;  // drafting in pick_layout's last layout (kept unless another leads by kLayStick)
     bool lay_deep = false;  // in pick_deep's deeper class (kept likewise)
     std::vector<float> conf;  // its drafts' probabilities under the drafter (StepModel::draft_probs; empty: unknown)
@@ -584,6 +588,9 @@ class BatchEngine final : public Engine {
   void loop();
   bool is_stop(const Req &r, int32_t tok) const;
   bool jump_forward(Req &r);
+  static constexpr float kCandMiss = 0.15f;
+  static constexpr uint32_t kCandProbe = 16;
+  static void cand_observe(const Req &r, bool decided);
   // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues).
   Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev);
   // Logprobs on the model's side (device_logprobs) for the rows of the last step / verify:

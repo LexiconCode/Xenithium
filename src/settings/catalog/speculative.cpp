@@ -335,12 +335,12 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_JUMP_FORWARD", .flag = "--jump-forward", .label = "Jump-forward", .group = Group::speculative, .kind = Kind::toggle,
      .bind = bind<&serve::Options::jump_forward>(), .value_hint = "0|1", .needs = {Capability::draft_scheduling},
      .brief = "Structured output: where the request's grammar or schema allows only one continuation (a key, a closing bracket, a fixed "
-         "value), the step checks those tokens as its guesses instead of the drafter's, when the drafter guessed otherwise.\n"
+         "value), the step checks those tokens as its guesses instead of the drafter's, when the drafter's guess is not allowed there.\n"
          "\n"
          "`on`  the default\n"
          "`off`  the drafter's guesses only\n"
          "\n"
-         "Gives: + a little decode speed on structured output (about 7% of a JSON answer's tokens are forced).\n"
+         "Gives: + a little decode speed on structured output where the drafter guesses wrong (a fixed key it has not seen).\n"
          "Takes: - nothing on other requests.\n"
          "Output: the same."},
     {.key = "XEN_CONF_ROWS", .flag = "--conf-rows", .label = "Rows by draft confidence", .group = Group::speculative, .kind = Kind::toggle,

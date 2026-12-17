@@ -335,10 +335,13 @@ std::pair<double, double> BatchEngine::pf_fit() const {
   return {a, b};
 }
 
-// Jump-forward: the request's grammar forces its next tokens and the drafter's first draft is not the first of them ->
+// Jump-forward: the request's grammar forces its next tokens and the drafter's first draft is not allowed there ->
 // the forced tokens are the drafts (a chain, at most as many rows as the drafter's drafts: the step's layout holds).
+// An allowed first draft stays: it is the model's own split of the forced text more often than the grammar's longest
+// tokens are (measured: forced drafts in place of allowed ones were accepted 77 times in 470 steps).
 bool BatchEngine::jump_forward(Req &r) {
   if (!cfg_.jump_forward || !r.constraint || r.drafts.empty() || r.lk_used) return false;
+  if (const uint64_t *al = r.constraint->allowed(); !al || ((al[static_cast<size_t>(r.drafts[0]) >> 6] >> (r.drafts[0] & 63)) & 1)) return false;
   std::vector<int32_t> f;
   r.constraint->forced(f, static_cast<int>(r.drafts.size()));
   if (f.empty() || f[0] == r.drafts[0]) return false;
@@ -347,6 +350,7 @@ bool BatchEngine::jump_forward(Req &r) {
   r.conf.clear();
   return true;
 }
+
 
 bool BatchEngine::is_stop(const Req &r, int32_t tok) const {
   const auto &st = r.params.stop_token_ids;
@@ -424,6 +428,9 @@ int BatchEngine::cands_for(const std::vector<const Req *> &reqs) const {
     if (r->constraint) {
       // a token mask reads the row's allowed candidates (masked_cands): every tile there is, for the most exact rows
       if (m_.cand_cards() <= 0 || !r->sampler->cands_ok_masked(tmax)) return 0;
+      // a request whose rows its candidates often cannot decide (a sampled one whose top_k reaches past the allowed
+      // candidates) reads full rows: a step that falls back fetches both, a walk that stops early loses its drafts
+      if (r->cand_miss > kCandMiss && ++r->cand_probe % kCandProbe != 0) return 0;
       T = std::max(T, tmax);
       continue;
     }
@@ -431,6 +438,11 @@ int BatchEngine::cands_for(const std::vector<const Req *> &reqs) const {
     T = std::max(T, r->params.top_k);
   }
   return T;
+}
+
+void BatchEngine::cand_observe(const Req &r, bool decided) {
+  r.cand_miss += ((decided ? 0.0f : 1.0f) - r.cand_miss) * 0.2f;
+  if (!decided && r.cand_miss > kCandMiss) r.cand_probe = 0;
 }
 
 bool BatchEngine::masked_cands(const uint64_t *allowed, int64_t vocab, const int32_t *ids, const float *vals, int n, int T, int parts, int need,
@@ -720,7 +732,9 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       const float *cv = cand_vals_.data() + row_i * cn;
       Sampler::Row w;
       const uint64_t *al = r.constraint ? r.constraint->allowed() : nullptr;
-      if (al && !masked_cands(al, m_.vocab(), ci, cv, cn, cand_T_, m_.cand_cards(), r.sampler->greedy_pick() ? 1 : r.params.top_k, fid, fval)) {
+      const bool ok = !al || masked_cands(al, m_.vocab(), ci, cv, cn, cand_T_, m_.cand_cards(), r.sampler->greedy_pick() ? 1 : r.params.top_k, fid, fval);
+      if (al) cand_observe(r, ok);
+      if (!ok) {
         empty = true;
         break;
       }
@@ -773,7 +787,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
             const int32_t *ci = cand_ids_.data() + row_i * static_cast<size_t>(cn);
             const float *cv = cand_vals_.data() + row_i * static_cast<size_t>(cn);
             const uint64_t *al = r.constraint ? r.constraint->allowed() : nullptr;
-            if (al && !masked_cands(al, m_.vocab(), ci, cv, cn, cand_T_, m_.cand_cards(), r.sampler->greedy_pick() ? 1 : r.params.top_k, tfid, tfval)) break;
+            if (al && !masked_cands(al, m_.vocab(), ci, cv, cn, cand_T_, m_.cand_cards(), r.sampler->greedy_pick() ? 1 : r.params.top_k, tfid, tfval)) {
+          cand_observe(r, false);
+          break;
+        }
             if (al) r.sampler->prepare_cands(tfid.data(), tfval.data(), static_cast<int>(tfid.size()), trow);
             else r.sampler->prepare_cands(ci, cv, cn, trow);
             if (trow.idx.empty() && trow.pick < 0) break;
@@ -823,7 +840,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         const int32_t *ci = cand_ids_.data() + row_i * static_cast<size_t>(cn);
         const float *cv = cand_vals_.data() + row_i * static_cast<size_t>(cn);
         const uint64_t *al = r.constraint ? r.constraint->allowed() : nullptr;
-        if (al && !masked_cands(al, m_.vocab(), ci, cv, cn, cand_T_, m_.cand_cards(), r.sampler->greedy_pick() ? 1 : r.params.top_k, cfid, cfval)) break;
+        if (al && !masked_cands(al, m_.vocab(), ci, cv, cn, cand_T_, m_.cand_cards(), r.sampler->greedy_pick() ? 1 : r.params.top_k, cfid, cfval)) {
+          cand_observe(r, false);
+          break;
+        }
         if (al) r.sampler->prepare_cands(cfid.data(), cfval.data(), static_cast<int>(cfid.size()), crow);
         else r.sampler->prepare_cands(ci, cv, cn, crow);
         if (crow.idx.empty() && crow.pick < 0) break;
