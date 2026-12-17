@@ -1897,6 +1897,38 @@ struct ForcingSpec final : core::ConstraintSpec {
 
 // Jump-forward: forced tokens verified as drafts. Output == plain decoding and == jump-forward off (greedy and
 // sampled, chains and trees, full and candidate rows), and the forced drafts are accepted.
+// constraint_in_prompt: the system line naming the constraint (constraint_note / with_constraint_note)
+void test_constraint_note() {
+  using xenithium::server::detail::constraint_note;
+  using xenithium::server::detail::with_constraint_note;
+  json::Value schema, msgs;
+  json::parse(R"({"type":"object","properties":{"year":{"type":"integer"}},"required":["year"]})", schema);
+  const std::string n1 = constraint_note(schema, true, false, false, 0, "");
+  expect(n1.find("JSON schema") != std::string::npos && n1.find("\"year\"") != std::string::npos, "constraint note: a schema is named with its text");
+  json::Value obj;
+  json::parse(R"({"type":"object"})", obj);
+  expect(constraint_note(obj, true, false, false, 0, "") == "Answer with a JSON object.", "constraint note: json_object");
+  json::Value ch;
+  json::parse(R"({"enum":["yes","no"]})", ch);
+  const std::string n3 = constraint_note(ch, true, true, false, 0, "");
+  expect(n3.find("\nyes\nno") != std::string::npos, "constraint note: choices listed");
+  expect(constraint_note(schema, false, false, true, static_cast<int>(text::XgrammarKind::regex), "[a-z]+").find("regular expression exactly, and nothing else:\n[a-z]+") != std::string::npos,
+         "constraint note: a regex");
+  expect(constraint_note(schema, false, false, true, static_cast<int>(text::XgrammarKind::structural_tag), "{}").empty() &&
+             constraint_note(schema, false, false, false, 0, "").empty(),
+         "constraint note: nothing for a structural tag or no constraint");
+  json::parse(R"([{"role":"user","content":"hi"}])", msgs);
+  json::Value a = with_constraint_note(msgs, "NOTE");
+  expect(a.arr.size() == 2 && *a.arr[0].get_string("role") == "system" && *a.arr[0].get_string("content") == "NOTE",
+         "constraint note: a new system message first");
+  json::parse(R"([{"role":"system","content":"Be brief."},{"role":"user","content":"hi"}])", msgs);
+  json::Value b = with_constraint_note(msgs, "NOTE");
+  expect(b.arr.size() == 2 && *b.arr[0].get_string("content") == "Be brief.\n\nNOTE", "constraint note: appended to the system message");
+  json::parse(R"([{"role":"system","content":[{"type":"text","text":"Be brief."}]},{"role":"user","content":"hi"}])", msgs);
+  json::Value c = with_constraint_note(msgs, "NOTE");
+  expect(c.arr[0].get("content")->arr.size() == 2, "constraint note: a text part added to a system message of parts");
+}
+
 void test_jump_forward() {
   const int V = 4096;
   auto run = [&](int depth, bool tree, int cand_T, bool jf, std::map<uint64_t, std::vector<int32_t>> &out, core::Stats &st, int &errors) {
@@ -7723,6 +7755,7 @@ int main() {
   test_masked_cands();
   test_masked_trees();
   test_jump_forward();
+  test_constraint_note();
   test_cand_fallback();
   g_mask_sel = true;  // again, candidates selected under the masks
   test_masked_cands();

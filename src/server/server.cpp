@@ -56,6 +56,70 @@ namespace xenithium::server {
 
 using json::Value;
 
+namespace detail {
+// The request's output constraint told to the model (XEN_CONSTRAINT_IN_PROMPT, or the request's constraint_in_prompt):
+// one system line naming the schema / pattern / grammar / choices, as OpenAI's structured outputs show the model the
+// schema. Without it the model writes blind and the grammar corrects it token by token (field order, types, formats the
+// prompt never named). Empty: nothing to tell (no constraint, a structural tag).
+std::string constraint_note(const json::Value& schema, bool constrained, bool raw_choice, bool xg_on, int xg_kind, const std::string& xg_source) {
+  using Value = json::Value;
+  if (xg_on) {
+    switch (static_cast<text::XgrammarKind>(xg_kind)) {
+      case text::XgrammarKind::regex:
+        return "Answer with text that matches this regular expression exactly, and nothing else:\n" + xg_source;
+      case text::XgrammarKind::grammar:
+        return "Answer with text that follows this grammar exactly, and nothing else:\n" + xg_source;
+      case text::XgrammarKind::json_schema:
+        return "Answer with JSON that matches this JSON schema:\n" + xg_source;
+      case text::XgrammarKind::structural_tag:
+        return {};
+    }
+    return {};
+  }
+  if (!constrained) return {};
+  if (raw_choice) {
+    const Value* e = schema.get("enum");
+    if (!e || !e->is_array()) return {};
+    std::string s = "Answer with exactly one of these, and nothing else:";
+    for (const Value& v : e->arr) s += "\n" + (v.is_string() ? v.str : json::dump(v));
+    return s;
+  }
+  if (schema.obj.size() == 1 && schema.get_string("type") && *schema.get_string("type") == "object") return "Answer with a JSON object.";
+  return "Answer with JSON that matches this JSON schema:\n" + json::dump(schema);
+}
+
+// `messages` with the note added to its system message (a string or text parts), or a new system message first
+json::Value with_constraint_note(const json::Value& messages, const std::string& note) {
+  using Value = json::Value;
+  Value out = messages;
+  if (!out.is_array()) return out;
+  if (!out.arr.empty() && out.arr[0].is_object()) {
+    Value& m = out.arr[0];
+    const std::string* role = m.get_string("role");
+    if (role && (*role == "system" || *role == "developer")) {
+      Value* c = m.get("content");
+      if (c && c->is_string()) {
+        c->str += (c->str.empty() ? "" : "\n\n") + note;
+        return out;
+      }
+      if (c && c->is_array()) {
+        Value part = Value::object();
+        part.set("type", Value::string("text"));
+        part.set("text", Value::string("\n\n" + note));
+        c->push(std::move(part));
+        return out;
+      }
+    }
+  }
+  Value sys = Value::object();
+  sys.set("role", Value::string("system"));
+  sys.set("content", Value::string(note));
+  out.arr.insert(out.arr.begin(), std::move(sys));
+  return out;
+}
+
+}  // namespace detail
+
 namespace {
 
 constexpr size_t kMaxChoices = 128;  // OpenAI's `n` bound
@@ -2411,6 +2475,17 @@ struct Server::Impl final : core::EventSink {
       if ((!image_urls.empty() || !video_urls.empty()) && !p.media_lane)  // ran as text: it must not hold a text lane with media work
         return send_error({400, "write the image_url / video_url keys of media parts plainly, not with JSON escapes", "BadRequestError", "messages"});
       opt.images = cfg.media != nullptr;
+      Value noted;  // the messages with the constraint told (constraint_note)
+      {
+        static const bool by_default = util::env_is_one("XEN_CONSTRAINT_IN_PROMPT");
+        bool tell = by_default;
+        if (!read_bool(r, "constraint_in_prompt", tell, err)) return send_error(err);
+        if (tell)
+          if (const std::string note = detail::constraint_note(constraint_schema, constrained, raw_choice, xg.on, static_cast<int>(xg.kind), xg.source); !note.empty()) {
+            noted = detail::with_constraint_note(*messages, note);
+            messages = &noted;
+          }
+      }
       std::vector<text::PromptSegment> segments;
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
