@@ -2792,7 +2792,14 @@ struct Server::Impl final : core::EventSink {
       const int32_t after = chat && thinking ? think_end : -1;
       if (xg.on) {
         sp.constraint = constraint_xg(xg.kind, xg.source, after, cerr);
-        if (!sp.constraint) return send_error({400, "structured output: " + cerr, "BadRequestError", xg.param});
+        // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
+        // request unconstrained (reported once) instead of failing it
+        if (!sp.constraint && xg.param == "tools") {
+          static std::once_flag told;
+          std::call_once(told, [&] { std::fprintf(stderr, "server: tool-call grammar not compiled (%s); such requests run unconstrained\n", cerr.c_str()); });
+        } else if (!sp.constraint) {
+          return send_error({400, "structured output: " + cerr, "BadRequestError", xg.param});
+        }
       } else {
         const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
         sp.constraint = constraint_for(s, raw_choice, after, cerr);
