@@ -707,30 +707,32 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     host |= r.host;
   }
   m_.verify(segs);
+  // the rows' masks while the cards verify (the picks below wait for them)
+  int cand_T = 0;
+  bool masks = false;
+  if (host) {
+    std::vector<const Req *> hr;
+    for (int k = 0; k < N; ++k) hr.push_back(active_[dec[static_cast<size_t>(k)]].get());
+    cand_T = cands_for(hr);
+    if (cand_T > 0 && m_.cand_masks()) {
+      std::vector<Req *> rq;
+      std::vector<const int *> par;
+      for (int k = 0; k < N; ++k) {
+        Req *q = active_[dec[static_cast<size_t>(k)]].get();
+        rq.push_back(act[static_cast<size_t>(k)] ? q : nullptr);
+        par.push_back(is_tree[static_cast<size_t>(k)] ? q->tree.data() : nullptr);
+      }
+      masks = step_masks(rq, rr, off, toks.data(), par, rows);
+    }
+  }
   std::vector<int32_t> dev(static_cast<size_t>(rows));
   m_.picks(rows, dev.data());
   // when every host request reads only its top_k, each row's candidates (both cards' top T tiles) instead of the
   // whole rows; cn = candidates per row, 0 = full rows in logits_
   int cn = 0;
   if (host) {
-    std::vector<const Req *> hr;
-    for (int k = 0; k < N; ++k) hr.push_back(active_[dec[static_cast<size_t>(k)]].get());
-    if (const int T = cands_for(hr); T > 0) {
-      bool masks = false;
-      if (m_.cand_masks()) {
-        std::vector<Req *> rq;
-        std::vector<const int *> par;
-        for (int k = 0; k < N; ++k) {
-          Req *q = active_[dec[static_cast<size_t>(k)]].get();
-          rq.push_back(act[static_cast<size_t>(k)] ? q : nullptr);
-          par.push_back(is_tree[static_cast<size_t>(k)] ? q->tree.data() : nullptr);
-        }
-        masks = step_masks(rq, rr, off, toks.data(), par, rows);
-      }
-      cand_T_ = T, cn = cands_masked(rows, T, masks);
-    } else {
-      m_.logits(rows, logits_);
-    }
+    if (cand_T > 0) cand_T_ = cand_T, cn = cands_masked(rows, cand_T, masks);
+    else m_.logits(rows, logits_);
   }
   // device logprobs: every row of a greedy request that wants them (its token there is the pick)
   std::vector<TokenLogprob> dlp;
@@ -2939,6 +2941,23 @@ void BatchEngine::loop() {
         const auto t0 = clock::now();
         m_.step(slots, toks.data());
         const int rows = static_cast<int>(dec.size());
+        int cand_T = 0;  // the candidates' T and the rows' masks while the cards run the step
+        bool masks = false;
+        if (host) {
+          std::vector<const Req *> hr;
+          for (size_t i : dec) hr.push_back(active_[i].get());
+          cand_T = cands_for(hr);
+          if (cand_T > 0 && m_.cand_masks()) {
+            std::vector<Req *> rq;
+            std::vector<int> one(static_cast<size_t>(rows), 1), at(static_cast<size_t>(rows));
+            for (int k = 0; k < rows; ++k) {
+              Req *q = active_[dec[static_cast<size_t>(k)]].get();
+              rq.push_back(q->constraint ? q : nullptr);
+              at[static_cast<size_t>(k)] = k;
+            }
+            masks = step_masks(rq, one, at, toks.data(), std::vector<const int *>(static_cast<size_t>(rows), nullptr), rows);
+          }
+        }
         std::vector<int32_t> dev(static_cast<size_t>(rows));
         m_.picks(rows, dev.data());
         static const bool step_log = util::env_flag("XEN_PF_LOG");  // the steps beside the calls
@@ -2947,24 +2966,8 @@ void BatchEngine::loop() {
                        dsec(clock::now() - t0).count() * 1e3);
         int cn = 0;  // candidate rows (cands_for), 0 = full rows
         if (host) {
-          std::vector<const Req *> hr;
-          for (size_t i : dec) hr.push_back(active_[i].get());
-          if (const int T = cands_for(hr); T > 0) {
-            bool masks = false;
-            if (m_.cand_masks()) {
-              std::vector<Req *> rq;
-              std::vector<int> one(static_cast<size_t>(rows), 1), at(static_cast<size_t>(rows));
-              for (int k = 0; k < rows; ++k) {
-                Req *q = active_[dec[static_cast<size_t>(k)]].get();
-                rq.push_back(q->constraint ? q : nullptr);
-                at[static_cast<size_t>(k)] = k;
-              }
-              masks = step_masks(rq, one, at, toks.data(), std::vector<const int *>(static_cast<size_t>(rows), nullptr), rows);
-            }
-            cand_T_ = T, cn = cands_masked(rows, T, masks);
-          } else {
-            m_.logits(rows, logits_);
-          }
+          if (cand_T > 0) cand_T_ = cand_T, cn = cands_masked(rows, cand_T, masks);
+          else m_.logits(rows, logits_);
         }
         std::vector<Pick> pk(static_cast<size_t>(rows));
         std::vector<Pick> hp;  // the host rows
