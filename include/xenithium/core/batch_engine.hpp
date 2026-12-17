@@ -206,7 +206,11 @@ class StepModel {
   virtual std::vector<float> draft_probs(int slot) const { (void)slot; return {}; }
   // Diagnostic (XEN_GRAMMAR_DRAFT_LOG): each of the slot's last draft rows' 16 drafter candidates, best first (empty:
   // unknown).
-  virtual std::vector<int32_t> draft_cands(int slot) const { (void)slot; return {}; }
+  virtual const std::vector<int32_t> &draft_cands(int slot) const {
+    (void)slot;
+    static const std::vector<int32_t> none;
+    return none;
+  }
   // KV positions one decode step of a sequence at draft depth d writes past its position (the verify rows and the drafter
   // passes after it, up to the next drafts; d 0: the one row). Default: the MTP drafter's.
   virtual int64_t kv_ahead(int depth) const { return depth > 0 ? 2 + 2 * static_cast<int64_t>(depth) : 1; }

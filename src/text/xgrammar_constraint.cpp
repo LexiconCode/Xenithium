@@ -194,13 +194,16 @@ class FreeConstraint final : public core::TokenConstraint {
 class XgConstraint final : public core::TokenConstraint {
  public:
   XgConstraint(const xgrammar::CompiledGrammar &g, int64_t vocab, int32_t start_after, std::shared_ptr<const std::vector<uint64_t>> special)
-      : m_(g), wait_(start_after), mask_(static_cast<size_t>((vocab + 63) / 64), 0), words_((vocab + 31) / 32), special_(std::move(special)) {}
+      : m_(g), wait_(start_after), words_((vocab + 31) / 32), special_(std::move(special)) {}
+  XgConstraint(xgrammar::GrammarMatcher m, int64_t words, int32_t wait, std::shared_ptr<const std::vector<uint64_t>> special)
+      : m_(std::move(m)), wait_(wait), words_(words), special_(std::move(special)) {}
 
   const uint64_t *allowed() override {
     if (wait_ >= 0 || failed_ || m_.IsTerminated()) return nullptr;
     if (have_) return last_;  // the same state: asked again (a fallback, a check before the walk)
     // xgrammar's int32 bitmask (bit t of word t / 32) is the engine's uint64 one (bit t of word t / 64) on a
-    // little-endian host: the same bytes.
+    // little-endian host: the same bytes. Allocated at the first ask (a copy that only walks drafts never needs it).
+    if (mask_.empty()) mask_.assign(static_cast<size_t>((words_ + 1) / 2), 0);
     DLTensor t{};
     t.data = mask_.data();
     t.device = DLDevice{kDLCPU, 0};
@@ -223,30 +226,25 @@ class XgConstraint final : public core::TokenConstraint {
   std::unique_ptr<core::TokenConstraint> clone() const override {
     std::unique_ptr<XgConstraint> c;
     try {
-      c = std::make_unique<XgConstraint>(m_.Fork(), static_cast<int64_t>(mask_.size()) * 64, wait_);
+      c = std::make_unique<XgConstraint>(m_.Fork(), words_, wait_, special_);
     } catch (const std::exception& e) {
       xg_failed("fork", e.what());
       return nullptr;  // the engine selects the rows after without masks
     }
     c->failed_ = failed_;
-    c->words_ = words_;
-    c->special_ = special_;
     return c;
   }
-  XgConstraint(xgrammar::GrammarMatcher m, int64_t vocab64, int32_t wait)
-      : m_(std::move(m)), wait_(wait), mask_(static_cast<size_t>(vocab64 / 64), 0), words_(0) {}
 
   void forced(std::vector<int32_t> &out, int max) override {
     out.clear();
     if (wait_ >= 0 || failed_ || max <= 0 || m_.IsTerminated()) return;
     try {
-      out = m_.FindJumpForwardTokens();
+      out = m_.FindJumpForwardTokens();  // greedy tokens of the forced text; the last withheld when a longer token could start there
     } catch (const std::exception& e) {
       xg_failed("jump-forward", e.what());
       out.clear();
       return;
     }
-     // greedy tokens of the forced text; the last withheld when a longer token could start there
     if (static_cast<int>(out.size()) > max) out.resize(static_cast<size_t>(max));
   }
 
@@ -268,17 +266,9 @@ class XgConstraint final : public core::TokenConstraint {
   // One token against the grammar without its mask (xgrammar's AcceptToken: a refused token leaves the state as it
   // was). A special token is decided by the mask: xgrammar logs a warning for each one it refuses.
   bool try_accept(int32_t token) override {
-    if (wait_ >= 0 || failed_ || m_.IsTerminated()) {  // nothing constrained here (allowed() is null)
-      accept(token);
-      return true;
-    }
-    if (token < 0 || static_cast<size_t>(token >> 6) >= mask_.size()) return false;
-    if (special_ && static_cast<size_t>(token >> 6) < special_->size() && (((*special_)[static_cast<size_t>(token >> 6)] >> (token & 63)) & 1)) {
-      const uint64_t *m = allowed();
-      if (m && !((m[static_cast<size_t>(token >> 6)] >> (token & 63)) & 1)) return false;
-      accept(token);
-      return true;
-    }
+    if (wait_ >= 0 || failed_ || m_.IsTerminated()) return core::TokenConstraint::try_accept(token);  // nothing constrained here
+    if (token < 0 || static_cast<int64_t>(token >> 5) >= words_) return false;
+    if (special_ && core::mask_allows(special_->data(), token)) return core::TokenConstraint::try_accept(token);  // special: by the mask
     try {
       if (!m_.AcceptToken(token)) return false;
     } catch (const std::exception& e) {

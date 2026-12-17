@@ -135,19 +135,20 @@ json::Value tool_grammar_tag(const json::Value& tools, bool parallel_calls) {
     const Value* f = t.get_object("function");
     const std::string* name = f ? f->get_string("name") : nullptr;
     if (!name) continue;
-    Value params = f->get("parameters") && f->get("parameters")->is_object() ? *f->get("parameters") : Value::object();
+    const Value* given = f->get("parameters");
+    Value params = given && given->is_object() ? *given : Value::object();
     if (params.obj.empty()) {
       params.set("type", Value::string("object"));
       params.set("properties", Value::object());
     }
     Value content = Value::object();
     content.set("type", Value::string("json_schema"));
-    content.set("json_schema", params);
+    content.set("json_schema", std::move(params));
     content.set("style", Value::string("qwen_xml"));
     Value tag = Value::object();
     tag.set("type", Value::string("tag"));
     tag.set("begin", Value::string("<tool_call>\n<function=" + *name + ">\n"));
-    tag.set("content", content);
+    tag.set("content", std::move(content));
     tag.set("end", Value::string("\n</function>\n</tool_call>"));
     tags.push(std::move(tag));
   }
@@ -158,13 +159,13 @@ json::Value tool_grammar_tag(const json::Value& tools, bool parallel_calls) {
   ex.push(Value::string("</think>"));
   Value fmt = Value::object();
   fmt.set("type", Value::string("triggered_tags"));
-  fmt.set("triggers", trig);
-  fmt.set("tags", tags);
-  fmt.set("excludes", ex);
+  fmt.set("triggers", std::move(trig));
+  fmt.set("tags", std::move(tags));
+  fmt.set("excludes", std::move(ex));
   fmt.set("stop_after_first", Value::boolean(!parallel_calls));
   Value out = Value::object();
   out.set("type", Value::string("structural_tag"));
-  out.set("format", fmt);
+  out.set("format", std::move(fmt));
   return out;
 }
 
@@ -392,6 +393,7 @@ struct XgRequest {
   bool on = false;
   text::XgrammarKind kind = text::XgrammarKind::regex;
   std::string source, param;
+  bool server_chosen = false;  // the server's own grammar (tool calls): one it cannot compile runs unconstrained
 };
 
 // `response_format` (OpenAI) and the guided_json / guided_choice extensions become a JSON schema
@@ -2738,6 +2740,7 @@ struct Server::Impl final : core::EventSink {
             xg.kind = text::XgrammarKind::structural_tag;
             xg.source = json::dump(tag);
             xg.param = "tools";
+            xg.server_chosen = true;
             constrained = true;
           }
       }
@@ -2798,7 +2801,7 @@ struct Server::Impl final : core::EventSink {
         sp.constraint = constraint_xg(xg.kind, xg.source, after, cerr);
         // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
         // request unconstrained (reported once) instead of failing it
-        if (!sp.constraint && xg.param == "tools") {
+        if (!sp.constraint && xg.server_chosen) {
           static std::once_flag told;
           std::call_once(told, [&] { std::fprintf(stderr, "server: tool-call grammar not compiled (%s); such requests run unconstrained\n", cerr.c_str()); });
         } else if (!sp.constraint) {

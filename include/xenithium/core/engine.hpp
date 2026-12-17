@@ -26,6 +26,9 @@
 
 namespace xenithium::core {
 
+// Whether bitset m (bit t of word t / 64) allows token t; null = any token.
+inline bool mask_allows(const uint64_t* m, int32_t t) { return !m || ((m[static_cast<size_t>(t) >> 6] >> (t & 63)) & 1); }
+
 // A token-level constraint on a request's output (structured output). The engine starts
 // one per request from SamplingParams::constraint, asks it for the allowed tokens before every pick
 // and feeds it every emitted token.
@@ -38,8 +41,7 @@ class TokenConstraint {
   // Accepts the token when the constraint allows it (true); else the state stays as it was (false). The engine walks
   // drafts with it: a constraint that can check one token without its whole mask overrides it.
   virtual bool try_accept(int32_t token) {
-    const uint64_t* m = allowed();
-    if (m && !((m[static_cast<size_t>(token) >> 6] >> (token & 63)) & 1)) return false;
+    if (!mask_allows(allowed(), token)) return false;
     accept(token);
     return true;
   }

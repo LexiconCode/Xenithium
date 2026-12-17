@@ -1183,8 +1183,9 @@ class FakeModel final : public core::StepModel {
   // cands = draft_cands: the target's 16 best tokens at each draft position (the DFlash drafter's top-16)
   bool cands = false;
   std::vector<std::vector<int32_t>> cands_;
-  std::vector<int32_t> draft_cands(int s) const override {
-    return cands && static_cast<size_t>(s) < cands_.size() ? cands_[static_cast<size_t>(s)] : std::vector<int32_t>{};
+  const std::vector<int32_t> &draft_cands(int s) const override {
+    static const std::vector<int32_t> none;
+    return cands && static_cast<size_t>(s) < cands_.size() ? cands_[static_cast<size_t>(s)] : none;
   }
   int tree_verifies = 0, tree_side_accepts = 0, multi_tree_verifies = 0;  // tree verifies of several segments
   // StepModel:wide_depth / wide_from (a lone sequence's wider block after a good verify)
@@ -5485,11 +5486,6 @@ void test_prefix_mark(const std::string &tokdir, const char *format = "qwen38") 
   {  // the head mark: the second <|im_start|> when the prompt starts with a system block (the request's own, or the one the
      // template renders when the request has none); none on a completion
     const int32_t ims0 = tok.token_id("<|im_start|>");
-    auto second = [&](const std::vector<int32_t> &pr) {
-      for (size_t i = 1; i < pr.size(); ++i)
-        if (pr[i] == ims0) return static_cast<int32_t>(i);
-      return int32_t{-1};
-    };
     // the first header that is not a system turn (the template may render more than one system turn first)
     auto first_other = [&](const std::vector<int32_t> &pr) {
       for (size_t i = 1; i < pr.size(); ++i)
@@ -5500,7 +5496,6 @@ void test_prefix_mark(const std::string &tokdir, const char *format = "qwen38") 
         }
       return int32_t{-1};
     };
-    (void)second;
     const int32_t want_h = got.size() == 3 ? first_other(got[0].first) : -2, want_d = got.size() == 3 ? first_other(got[2].first) : -2;
     expect(st3 == 200 && heads.size() == 3 && want_h > 0 && heads[0] == want_h && heads[1] == -1 && want_d > 0 && heads[2] == want_d,
            "server: a chat request's head mark is where its system block ends (" + std::to_string(heads.empty() ? -2 : heads[0]) + " of " +

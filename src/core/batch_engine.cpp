@@ -353,7 +353,6 @@ std::pair<double, double> BatchEngine::pf_fit() const {
 bool BatchEngine::jump_forward(Req &r) {
   r.jf_from = 0;
   if (!r.constraint || r.drafts.empty() || r.lk_used) return false;
-  auto ok = [](const uint64_t *m, int32_t t) { return !m || ((m[static_cast<size_t>(t) >> 6] >> (t & 63)) & 1); };
   const int n = static_cast<int>(r.drafts.size());
   const bool tree = !r.tree.empty();
   if (tree) {  // a preorder tree of these drafts (parents before children), or left as it is
@@ -362,24 +361,23 @@ bool BatchEngine::jump_forward(Req &r) {
       if (r.tree[static_cast<size_t>(j)] < 0 || r.tree[static_cast<size_t>(j)] >= j) return false;
   }
   constexpr int kC = 16;  // candidates per draft position (StepModel::draft_cands)
-  const std::vector<int32_t> cv = cfg_.grammar_draft_pick ? m_.draft_cands(r.slot) : std::vector<int32_t>{};
-  const int cpos = static_cast<int>(cv.size()) / kC;
+  const std::vector<int32_t> &cv = m_.draft_cands(r.slot);
+  const int cpos = cfg_.grammar_draft_pick ? static_cast<int>(cv.size()) / kC : 0;
   int rejected = 0, picked = 0;
   bool jf = false;
   // XEN_GRAMMAR_DRAFT_LOG: the first ruled-out draft of a chain (a tree: its first draft), its candidates and which
   // the grammar allows there (mk: the mask before it), the forced run from there
   auto log_reject = [&](int pos, const uint64_t *mk, TokenConstraint &c) {
-    const auto lc = m_.draft_cands(r.slot);
     auto &x = r.rej;
     x = {};
     x.pos = pos;
     x.draft = r.drafts[static_cast<size_t>(pos)];
     x.tree = tree;
-    if (lc.size() >= static_cast<size_t>(pos + 1) * kC) {
+    if (cv.size() >= static_cast<size_t>(pos + 1) * kC) {
       x.have = true;
       for (int q = 0; q < kC; ++q) {
-        x.cand[q] = lc[static_cast<size_t>(pos) * kC + static_cast<size_t>(q)];
-        if (ok(mk, x.cand[q])) x.allowed |= static_cast<uint16_t>(1u << q);
+        x.cand[q] = cv[static_cast<size_t>(pos) * kC + static_cast<size_t>(q)];
+        if (mask_allows(mk, x.cand[q])) x.allowed |= static_cast<uint16_t>(1u << q);
       }
     }
     std::vector<int32_t> f;
@@ -419,7 +417,7 @@ bool BatchEngine::jump_forward(Req &r) {
   std::unique_ptr<TokenConstraint> root = r.constraint->clone();
   if (!root) {  // a constraint that cannot copy itself: its first draft only, against its mask
     const uint64_t *al = r.constraint->allowed();
-    if (ok(al, r.drafts[0])) return false;
+    if (mask_allows(al, r.drafts[0])) return false;
     rejected = n;
     if (draft_log_) log_reject(0, al, *r.constraint);
     std::vector<int32_t> f;
@@ -430,7 +428,7 @@ bool BatchEngine::jump_forward(Req &r) {
   } else if (!tree) {
     walk(*root, n);
   } else {
-    const std::vector<int> par = r.tree;
+    const std::vector<int> &par = r.tree;  // r.tree is replaced only after its last use
     std::vector<int> last(static_cast<size_t>(n) + 1, -1);  // each node's last child (its state then moves on)
     for (int j = 1; j <= n; ++j) last[static_cast<size_t>(par[static_cast<size_t>(j)])] = j;
     std::vector<std::unique_ptr<TokenConstraint>> st(static_cast<size_t>(n) + 1);  // the state after each node
@@ -439,7 +437,7 @@ bool BatchEngine::jump_forward(Req &r) {
     keep[0] = 1;
     if (draft_log_) {
       const uint64_t *al = r.constraint->allowed();
-      if (!ok(al, r.drafts[0])) log_reject(0, al, *r.constraint);
+      if (!mask_allows(al, r.drafts[0])) log_reject(0, al, *r.constraint);
     }
     int kept = 1;
     for (int j = 1; j <= n; ++j) {
