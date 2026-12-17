@@ -287,15 +287,14 @@ bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw,
   have = false;
   raw = false;
   xg = {};
-  {  // one kind of constraint per request (vLLM's rule): two would silently drop one
+  {  // one kind of guided constraint per request (vLLM's rule): two would silently drop one. response_format is not
+     // counted: a guided field next to it takes precedence, as before these fields were checked
     std::vector<std::string> given;
     for (const char* k : {"guided_json", "guided_choice", "guided_regex", "guided_grammar"})
       if (const Value* v = r.get(k); v && !v->is_null()) given.push_back(k);
     if (const Value* so = r.get("structured_outputs"); so && so->is_object())
       for (const char* k : {"json", "choice", "regex", "grammar", "structural_tag", "json_object"})
         if (const Value* v = so->get(k); v && !v->is_null() && !(v->is_bool() && !v->b)) given.push_back(std::string("structured_outputs.") + k);
-    if (const Value* rf = r.get("response_format"); rf && rf->is_object())
-      if (const std::string* t = rf->get_string("type"); t && *t != "text") given.push_back("response_format");
     if (given.size() > 1) {
       std::string list;
       for (const auto& g : given) list += (list.empty() ? "" : ", ") + g;

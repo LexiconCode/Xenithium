@@ -445,17 +445,16 @@ bool BatchEngine::step_masks(const std::vector<Req *> &reqs, const std::vector<i
   const size_t W = static_cast<size_t>((m_.vocab() + 63) / 64);
   if (mask_buf_.size() < static_cast<size_t>(rows) * W) mask_buf_.resize(static_cast<size_t>(rows) * W);
   row_mask_.assign(static_cast<size_t>(rows), nullptr);
-  bool any = false;
+  std::atomic<bool> any{false};
   auto bit = [](const uint64_t *m, int32_t t) { return !m || ((m[static_cast<size_t>(t) >> 6] >> (t & 63)) & 1); };
-  std::vector<std::unique_ptr<TokenConstraint>> st;
-  for (size_t k = 0; k < reqs.size(); ++k) {
+  // each request on its own thread (its rows of row_mask_ / mask_buf_ are its own)
+  parallel(reqs.size(), [&](size_t k) {
     Req *r = reqs[k];
-    if (!r || !r->constraint) continue;
+    if (!r || !r->constraint) return;
     const int n = rr[k], o = off[k];
     const int32_t *t = toks + o;
     const int *par = parents[k];
-    st.clear();
-    st.resize(static_cast<size_t>(n));
+    std::vector<std::unique_ptr<TokenConstraint>> st(static_cast<size_t>(n));
     std::vector<uint8_t> live(static_cast<size_t>(n), 0);  // row j's state is known (its path's drafts allowed)
     auto put = [&](int j, const uint64_t *m) {
       if (!m || std::all_of(m, m + W, [](uint64_t w) { return w == 0; })) return;  // an all-zero mask is no mask (Sampler::prepare)
@@ -479,8 +478,8 @@ bool BatchEngine::step_masks(const std::vector<Req *> &reqs, const std::vector<i
       live[static_cast<size_t>(j)] = 1;
       st[static_cast<size_t>(j)] = std::move(c);
     }
-  }
-  return any;
+  });
+  return any.load();
 }
 
 int BatchEngine::cands_masked(int rows, int T, bool masks) {
@@ -544,7 +543,9 @@ int32_t BatchEngine::masked_pick(Req &r, const int32_t *ids, const float *vals, 
   thread_local std::vector<int32_t> fid;
   thread_local std::vector<float> fval;
   const int need = r.sampler->greedy_pick() ? 1 : r.params.top_k;
-  if (!masked_cands(allowed, m_.vocab(), ids, vals, n, cand_T_, m_.cand_cards(), need, fid, fval, selected)) return -1;
+  const bool ok = masked_cands(allowed, m_.vocab(), ids, vals, n, cand_T_, m_.cand_cards(), need, fid, fval, selected);
+  cand_observe(r, ok);  // plain decode steps count too (cands_for's switch to full rows)
+  if (!ok) return -1;
   return r.sampler->sample_cands(fid.data(), fval.data(), static_cast<int>(fid.size()));
 }
 
@@ -722,7 +723,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         rq.push_back(act[static_cast<size_t>(k)] ? q : nullptr);
         par.push_back(is_tree[static_cast<size_t>(k)] ? q->tree.data() : nullptr);
       }
-      masks = step_masks(rq, rr, off, toks.data(), par, rows);
+      masks = step_masks(rq, rv, off, toks.data(), par, rows);  // the rows with drafts (rv), not the padding
     }
   }
   std::vector<int32_t> dev(static_cast<size_t>(rows));

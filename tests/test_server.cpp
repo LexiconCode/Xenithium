@@ -1810,12 +1810,13 @@ void test_masked_cands() {
 // goes back to full rows after a few misses, probing candidates now and then: output == full rows, few candidate fetches.
 void test_cand_fallback() {
   const int V = 4096;
+  for (const int depth : {3, 0}) {  // speculative steps, and plain decode steps
   std::map<uint64_t, std::vector<int32_t>> out[2];
   int calls[2] = {}, full[2] = {};
   for (int v = 0; v < 2; ++v) {
     FakeModel fm(1, 4096, 16, V);
     fm.rich = true;
-    fm.depth = 3;
+    fm.depth = depth;
     fm.cand_T = v ? 32 : 0;
     core::BatchConfig bc;
     bc.eos_ids = {0};
@@ -1841,11 +1842,12 @@ void test_cand_fallback() {
   if (!g_mask_sel)
     expect(out[0].size() == 1 && out[0] == out[1] && calls[1] > 0 && calls[1] * 5 < full[1],
            "masked cands: a request its candidates cannot decide reads full rows (== full rows; " + std::to_string(calls[1]) + " candidate fetches, " +
-               std::to_string(full[1]) + " full-row fetches, " + std::to_string(full[0]) + " without candidates)");
+               std::to_string(full[1]) + " full-row fetches, " + std::to_string(full[0]) + " without candidates), depth " + std::to_string(depth));
   else  // selected under its mask its candidates decide its rows: candidate rows throughout
     expect(out[0].size() == 1 && out[0] == out[1] && full[1] * 5 < calls[1],
            "masked selection: the same request on candidates selected under its mask (== full rows; " + std::to_string(calls[1]) + " candidate fetches, " +
-               std::to_string(full[1]) + " full-row fetches)");
+               std::to_string(full[1]) + " full-row fetches), depth " + std::to_string(depth));
+  }
 }
 
 // A constraint that forces runs of tokens: of every 6 positions, 2-4 allow one token each (a hash of the history),
@@ -5498,12 +5500,13 @@ void test_server(const std::string &tokdir) {
     expect(st == 400, "server: an invalid guided_regex answers 400");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_grammar\":5}", &st);
     expect(st == 400, "server: a guided_grammar that is not a string answers 400");
-    const json::Value two = post(r.base + "/v1/completions",
-                                 "{\"prompt\":\"x\",\"guided_regex\":\"a\",\"response_format\":{\"type\":\"json_object\"}}", &st);
+    const json::Value two = post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_regex\":\"a\",\"guided_json\":{\"type\":\"string\"}}", &st);
     const std::string two_s = json::dump(two);
     expect(st == 400 && two_s.find("only one kind") != std::string::npos, "server: two kinds of structured output in one request answer 400 (" + two_s.substr(0, 160) + ")");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4,\"guided_regex\":\"a\",\"response_format\":{\"type\":\"text\"}}", &st);
     expect(st == want, "server: response_format text next to a guided field is no second kind (" + std::to_string(st) + ")");
+    post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4,\"guided_json\":{\"type\":\"string\"},\"response_format\":{\"type\":\"json_object\"}}", &st);
+    expect(st == 200, "server: guided_json next to response_format json_object takes precedence, as before (" + std::to_string(st) + ")");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":0}", &st);
     expect(st == 400, "server: max_tokens 0 answers 400");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"model\":\"other\"}", &st);
