@@ -299,7 +299,12 @@ void ServerControl::adopt_if_running() {
   for (const ProcInfo &p : servers)
     if (p.pid == r.pid) cmdline = p.cmdline;
   r.host = flag_value(cmdline, "--host").value_or(std::string(kDefaultServerHost));
-  if (const std::optional<std::string> model = flag_value(cmdline, "--model")) {
+  std::optional<std::string> model = flag_value(cmdline, "--model");
+  if (const std::optional<std::string> file = flag_value(cmdline, "--settings"); !model && file) {  // scripts/start-server.sh names the file only
+    const std::string named = model_env_model(file->starts_with('/') ? *file : join_path(paths_.root, *file));
+    if (!named.empty()) model = named;
+  }
+  if (model) {
     r.model_id = ModelShelf::id_of_path(*model);
     if (const std::optional<ModelInfo> m = shelf_.find(*r.model_id)) r.size_gb = static_cast<double>(m->bytes) / kBytesPerGb;
   }

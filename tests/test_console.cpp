@@ -979,7 +979,7 @@ struct LifecycleRig {
                "lines=$(grep -c '^XEN_ADMIN_TOKEN=\\|^XEN_PRESET_NAME=' \"$SERVE_ENV\")\n"
                "echo \"start-server: the stub engine on $port, preset '${XEN_PRESET_NAME:-}', admin token ${XEN_ADMIN_TOKEN:+set}, "
                "$lines file lines for them\"\n"
-               "exec \"$CONSOLE_TEST_STUB\" --stub-engine \"$port\"\n");
+               "exec \"$CONSOLE_TEST_STUB\" --stub-engine \"$port\" --settings \"$SERVE_ENV\"\n");
     add_model("stubmodel", true);
   }
   // A settings file is the model's by its XEN_MODEL line. Without the stub engine, the unknown checkpoint is refused.
@@ -1177,6 +1177,7 @@ void test_adopt() {
   if (!find_servers().empty()) return;
   // A server another launcher started: the console finds it from server.pid and follows it without launching.
   LifecycleRig rig;
+  rig.add_model("othermodel", true);
   pid_t pid = -1;
   {
     Console first(options_in(rig.dir));
@@ -1191,10 +1192,18 @@ void test_adopt() {
   const bool adopted = wait_for([&] { return second.server.state() == ServerState::serving; }, std::chrono::seconds(10));
   expect(adopted && int_at(second.server.info(), "pid") == pid, "adopt: a server named by server.pid is found and followed");
   expect(second.activity.entries(5).size() > 0 && second.activity.entries(5)[0].text.find("Found the running server") != std::string::npos, "adopt: noted in the activity");
-  second.server.stop();
+  expect(second.server.model_id() == "stubmodel", "adopt: its model is read from the settings file on its command line");
   // Not the console's child here: it ends as a zombie of this test process until reaped.
   int st = 0;
+  // A switch from an adopted server knows the model to go back to.
+  setenv("CONSOLE_TEST_FAIL_MODEL", "othermodel", 1);
+  second.server.restart(5, "othermodel");
   if (pid > 0) wait_for([&] { return waitpid(pid, &st, WNOHANG) == pid; }, std::chrono::seconds(15));
+  expect(wait_for([&] { return second.server.state() == ServerState::serving && second.server.model_id() == "stubmodel" && int_at(second.server.info(), "pid") != pid; },
+                  std::chrono::seconds(30)),
+         "adopt: a failed switch goes back to the adopted server's model");
+  unsetenv("CONSOLE_TEST_FAIL_MODEL");
+  second.server.stop();
   expect(wait_for([&] { return second.server.state() == ServerState::stopped; }, std::chrono::seconds(10)), "adopt: stopping an adopted server works");
   second.stop();
 }
@@ -1202,7 +1211,7 @@ void test_adopt() {
 }  // namespace
 
 int main(int argc, char **argv) {
-  if (argc == 3 && std::string(argv[1]) == "--stub-engine") return run_stub_engine(std::atoi(argv[2]));
+  if (argc >= 3 && std::string(argv[1]) == "--stub-engine") return run_stub_engine(std::atoi(argv[2]));
   setenv("XEN_ADMIN_TOKEN", kAdminToken, 1);
   unsetenv("XEN_CONSOLE_TOKEN");
   unsetenv("XEN_CONSOLE_AUTH");
