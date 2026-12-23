@@ -24,7 +24,8 @@
 
   const app = getApp();
   const s = new ServeState(app);
-  let confirm = $state<'stop' | 'restart' | null>(null);
+  let confirm = $state<'stop' | 'restart' | 'switch' | null>(null);
+  let target = $state<string | null>(null);
   let breakdown = $state(false);
   let showStreams = $state(false);
 
@@ -44,6 +45,13 @@
   const heldBy = $derived(server?.busy ?? null);
   const heldWhy = $derived(heldBy === null ? null : `A ${heldBy} is using the server. Cancel it first.`);
   const heldScreen = $derived(heldBy?.startsWith('lab') ? 'lab' : 'benchmarks');
+
+  /** The models a switch can go to */
+  const others = $derived(app.models.filter((m) => m.servable && m.id !== server?.model_id));
+  function askSwitch(): void {
+    target = others.length === 1 ? (others[0]?.id ?? null) : null;
+    confirm = 'switch';
+  }
 
   // A server that does not end on Stop: a second stop after the backend's wait (ServerControl::kKillAfter, 5 s) kills it.
   const KILL_AFTER_MS = 5000;
@@ -211,6 +219,17 @@
       >
         <Icon name="restart" />Restart
       </button>
+      {#if others.length > 0}
+        <button
+          type="button"
+          class="btn"
+          disabled={s.busy || starting || heldBy !== null}
+          title={heldWhy}
+          onclick={askSwitch}
+        >
+          Switch model
+        </button>
+      {/if}
       <button
         type="button"
         class="btn danger stop"
@@ -603,6 +622,11 @@
     <button type="button" class="btn" disabled={s.busy || starting} onclick={() => (confirm = 'restart')}>
       Restart
     </button>
+    {#if others.length > 0}
+      <button type="button" class="btn" disabled={s.busy || starting || heldBy !== null} onclick={askSwitch}>
+        Switch model
+      </button>
+    {/if}
   {/if}
 </div>
 
@@ -646,6 +670,39 @@
         }}
       >
         Restart
+      </button>
+    {/snippet}
+  </Dialog>
+{:else if confirm === 'switch'}
+  <Dialog title="Switch to another model?" onclose={() => (confirm = null)}>
+    <fieldset class="choices">
+      <legend class="lbl">Serve next, with its saved settings</legend>
+      {#each others as m (m.id)}
+        <label>
+          <input type="radio" name="switch-model" value={m.id} bind:group={target} />
+          <span class="mono">{m.id}</span>
+          <span class="lbl num">{f.fixed(m.size_gb, 1)} GB</span>
+        </label>
+      {/each}
+    </fieldset>
+    <p>
+      New requests are refused while {f.plural(s.running.length, 'running reply', 'running replies')}
+      {s.running.length === 1 ? 'finishes' : 'finish'}, for at most 2 min, and until the new model has loaded.
+      If it does not start, {app.modelId} is launched again.
+    </p>
+    {#snippet actions()}
+      <button type="button" class="btn" onclick={() => (confirm = null)}>Cancel</button>
+      <button
+        type="button"
+        class="btn primary"
+        disabled={target === null}
+        onclick={() => {
+          const id = target;
+          confirm = null;
+          if (id !== null) void s.act(() => api.server.switchTo(id));
+        }}
+      >
+        Switch
       </button>
     {/snippet}
   </Dialog>
@@ -757,6 +814,29 @@
   }
   .go b {
     font-size: 16px;
+  }
+  .choices {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .choices label {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 32px;
+    cursor: pointer;
+  }
+  .choices .mono {
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .choices .num {
+    margin-left: auto;
+    white-space: nowrap;
   }
   .phoneactions {
     display: none;

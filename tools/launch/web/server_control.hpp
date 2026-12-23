@@ -6,6 +6,7 @@
 //
 //   stopped -> loading -> warming -> serving -> draining (restart) -> restarting -> warming -> serving
 //   any running state -> stopping -> stopped;  a process that ends unasked -> stopped with `error` and an alert
+//   a restart may name another model (a switch): one that ends before it serves -> restarting with the model before it
 //
 // A job that needs the server to itself (a benchmark, a lab experiment) reserves it: while a Lease is held, launch,
 // restart and stop from the API answer 409 busy, and the job stops and launches the server through the lease.
@@ -96,7 +97,9 @@ class ServerControl {
   // (a job holds the server, or a launch is under way), 404 `not_found` (no such model), 422 `will_not_load` (the
   // memory plan refuses: details carry its reason).
   void launch(const LaunchRequest &r);
-  void restart(int drain_timeout_s);
+  // model_id: the model to serve next (nullopt = the same one). Another model is checked before the running server is
+  // touched; when it does not come up, the model that ran before is launched again (alert `switch_failed`).
+  void restart(int drain_timeout_s, const std::optional<std::string> &model_id = std::nullopt);
   // SIGTERM; a second stop after kKillAfter of stopping sends SIGKILL (the terminal launcher's "Kill now").
   void stop();
   // Ends a load or a restart under way; a serving server is left alone.
@@ -147,16 +150,26 @@ class ServerControl {
   void publish_if_changed();
   void set_endpoint_locked();
 
-  void begin_launch(const LaunchRequest &r);  // the launch itself: plan, spawn, record; throws ApiError
+  struct PreparedLaunch {
+    ModelInfo model{};
+    std::string settings_file{};
+    Values values{};  // the launch settings
+  };
+  // A launch's checks: the model, its settings, the memory plan (server_running: on the cards as they are once the
+  // running server is gone). Throws ApiError.
+  [[nodiscard]] PreparedLaunch prepare_launch(const LaunchRequest &r, bool server_running) const;
+  void begin_launch(const LaunchRequest &r);  // the launch itself: checks, spawn, record; throws ApiError
   bool drain_and_stop(int drain_timeout_s);  // false: the server did not end
-  void restart_worker(std::string model_id, int drain_timeout_s);
+  void restart_worker(std::string model_id, int drain_timeout_s, std::optional<std::string> go_back_to);
+  void relaunch(const std::string &model_id);  // begin_launch for a restart: a refusal becomes the error and an alert
+  void go_back(const std::string &model_id, const std::string &failed_id, const std::string &why);
   bool wait_until_gone(std::chrono::seconds timeout);
   void signal_server(int sig);
 
   [[nodiscard]] ServerState state_locked() const;
   [[nodiscard]] json::Value info_locked() const;
   [[nodiscard]] json::Value load_locked() const;
-  [[nodiscard]] std::optional<std::string> refused_by_plan(const Values &launch_values, const ModelInfo &m) const;
+  [[nodiscard]] std::optional<std::string> refused_by_plan(const Values &launch_values, const ModelInfo &m, bool server_running) const;
   [[nodiscard]] std::string last_error_line() const;
 
   ServerPaths paths_;
@@ -179,6 +192,7 @@ class ServerControl {
   std::chrono::steady_clock::time_point stop_sent_{};
   bool restarting_ = false;
   bool restart_cancelled_ = false;  // stop or cancel during a restart: it does not launch again
+  std::optional<std::string> go_back_to_{};  // while a switched-to model loads: the model that ran before it
   bool launching_ = false;  // between a launch's checks and its spawn
   std::optional<std::string> busy_{};  // the job holding the lease
   std::optional<std::string> last_model_id_{};  // what a restart launches while nothing runs

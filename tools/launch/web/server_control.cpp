@@ -371,21 +371,31 @@ void ServerControl::handle_exit(pid_t pid, int code) {
   }
   const std::string log_line = asked ? std::string() : last_error_line();
   const std::string message = "The server " + why + ". Open the log for the cause, then launch it again.";
+  std::optional<std::string> back;  // a switch whose model ended before it served: the model to launch again
+  std::string failed_id;
   {
     std::lock_guard<std::mutex> g(mu_);
+    if (!asked && !was_serving && !busy_) back = go_back_to_;
+    go_back_to_.reset();
+    failed_id = run_.model_id.value_or("");
     run_ = Running{};
     phase_ = ServerState::stopped;
     progress_.reset();
     stopping_ = false;
     set_endpoint_locked();
     if (!asked) {
-      restarting_ = false;
+      restarting_ = back.has_value();  // set with the process gone, so that no other launch gets between
+      if (back) restart_cancelled_ = false;
       error_ = jobj({{"at_ms", jint(unix_now_ms())}, {"message", jstr(message)}, {"log_line", log_line.empty() ? jnull() : jstr(log_line)}});
     }
   }
   changed_.notify_all();
   if (asked) {
     activity_.note(ActivityLevel::info, "Server stopped");
+  } else if (back) {
+    if (worker_.joinable()) worker_.join();  // the switch's own thread: it ended with the launch
+    const std::string reason = log_line.empty() ? "the server " + why : log_line;
+    worker_ = std::thread([this, to = *back, failed_id, reason] { go_back(to, failed_id, reason); });
   } else {
     alerts_.raise({.id = "server-ended",
                    .level = AlertLevel::error,
@@ -481,25 +491,25 @@ void ServerControl::on_engine_event(std::string_view name, std::string_view data
 
 // ---- actions
 
-std::optional<std::string> ServerControl::refused_by_plan(const Values &launch_values, const ModelInfo &m) const {
+std::optional<std::string> ServerControl::refused_by_plan(const Values &launch_values, const ModelInfo &m, bool server_running) const {
   const std::string f = join_path(paths_.state_dir, "web-plan.env");
   std::string err;
   if (!write_text_atomic(f, launch_env_text(catalog_, launch_values, "the web console's launch check"), &err)) {
     log_.add(LogLevel::warn, LogSource::console, "memory plan not checked: " + err);
     return std::nullopt;
   }
-  const RunResult r = run_plan(f, paths_.root, false);
+  const RunResult r = run_plan(f, paths_.root, server_running);
   const std::optional<memory::Plan> plan = read_plan(r);
   if (!plan) {  // the plan could not run (no server binary, a resolver error): the launch itself will say more
     log_.add(LogLevel::warn, LogSource::console, "memory plan for " + m.name + " not available: " + plan_error_of(r));
     return std::nullopt;
   }
-  for (const Issue &i : plan_issues(*plan, false))
+  for (const Issue &i : plan_issues(*plan, server_running))
     if (i.error) return i.msg;
   return std::nullopt;
 }
 
-void ServerControl::begin_launch(const LaunchRequest &r) {
+ServerControl::PreparedLaunch ServerControl::prepare_launch(const LaunchRequest &r, bool server_running) const {
   const std::optional<ModelInfo> model = shelf_.find(r.model_id);
   if (!model)
     throw ApiError(status::kNotFound, "not_found", r.model_id + " is not in " + tilde(shelf_.dir()) + ". Pick a model from the list.");
@@ -515,17 +525,24 @@ void ServerControl::begin_launch(const LaunchRequest &r) {
   Values launch_values = launch_values_of(catalog_, defaults_, model->arch, values);
   ensure_keys_file(paths_.api_keys_file);
   use_console_keys_file(launch_values, paths_.api_keys_file);
-  const auto value = [&launch_values](const std::string &k) {
-    const auto it = launch_values.find(k);
-    return it == launch_values.end() ? std::string() : it->second;
-  };
-  const bool stub = value("XEN_STUB") == "1";
+  const auto stub_value = launch_values.find("XEN_STUB");
+  const bool stub = stub_value != launch_values.end() && stub_value->second == "1";
   if (model->arch.empty() && !stub)
     throw ApiError(status::kUnprocessable, "will_not_load",
                    r.model_id + " is not a checkpoint this engine serves" + (model->error.empty() ? "" : " (" + model->error + ")") + ". Pick another model.");
   if (!stub)
-    if (const std::optional<std::string> refused = refused_by_plan(launch_values, *model))
+    if (const std::optional<std::string> refused = refused_by_plan(launch_values, *model, server_running))
       throw ApiError(status::kUnprocessable, "will_not_load", "The memory plan says it will not load. Change the settings it names in Configure.", refused);
+  return {.model = *model, .settings_file = ms.file, .values = std::move(launch_values)};
+}
+
+void ServerControl::begin_launch(const LaunchRequest &r) {
+  const PreparedLaunch p = prepare_launch(r, false);
+  const auto value = [&p](const std::string &k) {
+    const auto it = p.values.find(k);
+    return it == p.values.end() ? std::string() : it->second;
+  };
+  const bool stub = value("XEN_STUB") == "1";
   std::string preset = r.preset_name;
   PresetNamer namer;
   {
@@ -540,7 +557,7 @@ void ServerControl::begin_launch(const LaunchRequest &r) {
   const int port = std::atoi(value("XEN_PORT").c_str());
   const StartedServer started = start_server({.root = paths_.root,
                                               .state_dir = paths_.state_dir,
-                                              .env_text = launch_env_text(catalog_, launch_values, tilde(ms.file), from_environment),
+                                              .env_text = launch_env_text(catalog_, p.values, tilde(p.settings_file), from_environment),
                                               .port = port,
                                               .extra_env = env});
   if (started.pid < 0)
@@ -555,7 +572,7 @@ void ServerControl::begin_launch(const LaunchRequest &r) {
                    .model_id = r.model_id,
                    .started_at_ms = std::nullopt,
                    .has_log = true,
-                   .size_gb = static_cast<double>(model->bytes) / kBytesPerGb};
+                   .size_gb = static_cast<double>(p.model.bytes) / kBytesPerGb};
     phase_ = ServerState::loading;
     progress_.reset();
     stopping_ = false;
@@ -579,7 +596,9 @@ void ServerControl::launch(const LaunchRequest &r) {
       throw ApiError(status::kConflict, "busy",
                      "A server is already running (pid " + std::to_string(run_.pid) + "). Stop it first, or restart it with the saved settings.");
     launching_ = true;
+    go_back_to_.reset();
   }
+  alerts_.clear("switch-failed");
   publish_if_changed();
   {
     FlagScope done(mu_, launching_);
@@ -632,20 +651,7 @@ bool ServerControl::drain_and_stop(int drain_timeout_s) {
   return wait_until_gone(kKillWait);
 }
 
-void ServerControl::restart_worker(std::string model_id, int drain_timeout_s) {
-  activity_.note(ActivityLevel::info, "Restarting " + model_id);
-  const bool stopped = drain_and_stop(drain_timeout_s);
-  bool cancelled;
-  {
-    std::lock_guard<std::mutex> g(mu_);
-    cancelled = restart_cancelled_ || !stopped || !watching_;
-    if (cancelled) restarting_ = false;
-  }
-  if (cancelled) {
-    if (!stopped) activity_.note(ActivityLevel::error, "The restart stopped: the old server did not end");
-    publish_if_changed();
-    return;
-  }
+void ServerControl::relaunch(const std::string &model_id) {
   try {
     begin_launch({.model_id = model_id, .preset_name = {}, .overrides = {}});
   } catch (const ApiError &e) {
@@ -657,23 +663,92 @@ void ServerControl::restart_worker(std::string model_id, int drain_timeout_s) {
     alerts_.raise({.id = "server-ended", .level = AlertLevel::error, .code = e.code(), .title = "The server did not start again.", .text = e.what(), .setting = std::nullopt, .at_ms = 0});
     activity_.note(ActivityLevel::error, "The restart failed: " + std::string(e.what()));
   }
+}
+
+// The model a switch loaded did not come up: the one before it serves again. Runs on worker_, restarting_ set.
+void ServerControl::go_back(const std::string &model_id, const std::string &failed_id, const std::string &why) {
+  bool cancelled;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    cancelled = restart_cancelled_ || !watching_;
+    if (cancelled) restarting_ = false;
+  }
+  if (!cancelled) {
+    activity_.note(ActivityLevel::warn, failed_id + " did not start: going back to " + model_id);
+    alerts_.raise({.id = "switch-failed",
+                   .level = AlertLevel::error,
+                   .code = "switch_failed",
+                   .title = failed_id + " did not start.",
+                   .text = "Going back to " + model_id + "." + (why.empty() ? std::string() : " The reason: " + why),
+                   .setting = std::nullopt,
+                   .at_ms = 0});
+    relaunch(model_id);
+  }
   publish_if_changed();
 }
 
-void ServerControl::restart(int drain_timeout_s) {
+void ServerControl::restart_worker(std::string model_id, int drain_timeout_s, std::optional<std::string> go_back_to) {
+  activity_.note(ActivityLevel::info, go_back_to ? "Switching from " + *go_back_to + " to " + model_id : "Restarting " + model_id);
+  const bool stopped = drain_and_stop(drain_timeout_s);
+  bool cancelled;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    cancelled = restart_cancelled_ || !stopped || !watching_;
+    if (cancelled) restarting_ = false;
+    else go_back_to_ = go_back_to;  // before the launch: a process that ends at once finds it (handle_exit)
+  }
+  if (cancelled) {
+    if (!stopped) activity_.note(ActivityLevel::error, "The restart stopped: the old server did not end");
+    publish_if_changed();
+    return;
+  }
+  if (!go_back_to) {
+    relaunch(model_id);
+    publish_if_changed();
+    return;
+  }
+  try {
+    begin_launch({.model_id = model_id, .preset_name = {}, .overrides = {}});
+    publish_if_changed();
+  } catch (const ApiError &e) {
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      go_back_to_.reset();
+    }
+    go_back(*go_back_to, model_id, std::string(e.what()) + (e.details() ? " " + *e.details() : std::string()));
+  }
+}
+
+void ServerControl::restart(int drain_timeout_s, const std::optional<std::string> &model_id) {
   std::string model;
+  std::optional<std::string> before;  // a switch: the model it goes back to when the new one does not start
   {
     std::lock_guard<std::mutex> g(mu_);
     if (busy_) throw ApiError(status::kConflict, "busy", "A " + *busy_ + " has the server. Wait for it or cancel it.");
     if (launching_ || restarting_) throw ApiError(status::kConflict, "busy", "The server is already starting. Wait for it.");
     const std::optional<std::string> id = run_.pid > 0 ? run_.model_id : last_model_id_;
-    if (!id) throw ApiError(status::kConflict, "busy", "No model to restart: the running server's model is not known. Stop it and launch one.");
-    model = *id;
+    if (!id && !model_id) throw ApiError(status::kConflict, "busy", "No model to restart: the running server's model is not known. Stop it and launch one.");
+    model = model_id ? *model_id : *id;
+    if (run_.pid > 0 && id && *id != model) before = id;
     restarting_ = true;
     restart_cancelled_ = false;
+    go_back_to_.reset();
   }
+  if (model_id) {
+    try {  // a model that cannot load is refused while the running one still serves
+      static_cast<void>(prepare_launch({.model_id = model, .preset_name = {}, .overrides = {}}, true));
+    } catch (...) {
+      {
+        std::lock_guard<std::mutex> g(mu_);
+        restarting_ = false;
+      }
+      publish_if_changed();
+      throw;
+    }
+  }
+  alerts_.clear("switch-failed");
   if (worker_.joinable()) worker_.join();  // the last restart's thread (it ended: restarting_ was false)
-  worker_ = std::thread([this, model, drain_timeout_s] { restart_worker(model, drain_timeout_s); });
+  worker_ = std::thread([this, model, drain_timeout_s, before] { restart_worker(model, drain_timeout_s, before); });
   publish_if_changed();
 }
 
@@ -682,6 +757,7 @@ void ServerControl::stop() {
     std::lock_guard<std::mutex> g(mu_);
     if (busy_) throw ApiError(status::kConflict, "busy", "A " + *busy_ + " has the server. Cancel it to stop the server.");
     if (restarting_) restart_cancelled_ = true;
+    go_back_to_.reset();
     if (run_.pid <= 0) return;
   }
   bool kill_now;
@@ -700,6 +776,7 @@ void ServerControl::cancel() {
     std::lock_guard<std::mutex> g(mu_);
     if (busy_) throw ApiError(status::kConflict, "busy", "A " + *busy_ + " has the server. Cancel it first.");
     if (restarting_) restart_cancelled_ = true;
+    go_back_to_.reset();
     const ServerState st = state_locked();
     loading = run_.pid > 0 && (st == ServerState::loading || st == ServerState::warming || st == ServerState::restarting);
   }

@@ -391,9 +391,12 @@ VRAM, RAM, engine version). Below about 800 px wide the menu moves above the con
 
 **Serve** (Run): the running server.
 - **Launch** when stopped (the model the top bar shows, with its saved settings); while loading, a bar of the weights
-  read so far with the time left, and **Cancel**; while serving, **Restart** and **Stop**. A restart lets running
-  replies finish first. A server that has not ended 5 seconds after **Stop** gets **Kill now**. While a benchmark or
-  a Lab experiment holds the server, Restart and Stop wait for it: cancel the run first.
+  read so far with the time left, and **Cancel**; while serving, **Restart**, **Switch model** and **Stop**. A restart
+  lets running replies finish first. **Switch model** does the same and then launches the model you pick with its saved
+  settings. A model that cannot load is refused while the running one still serves; one that ends before it serves
+  makes the console launch the previous model again and say why. New requests are refused until the new model has
+  loaded. A script does the same with `POST /api/server/restart {"model_id": "..."}`. A server that has not ended 5 seconds after **Stop** gets **Kill now**. While a benchmark or
+  a Lab experiment holds the server, Restart, Switch model and Stop wait for it: cancel the run first.
 - Live numbers, refreshed twice a second (every tick of the server), gliding to each new value: speed for all streams
   and per stream, decode step time against its floor, tokens per step, the KV pool, each stream's state, and where
   the step loop's time goes. **All streams** is the tokens of every stream per second over the last 5 seconds (prompt

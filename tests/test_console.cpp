@@ -973,13 +973,20 @@ struct LifecycleRig {
                "# The console test's start script: the stub engine on the settings' port, or a start that fails.\n"
                "port=$(sed -n 's/^XEN_PORT=//p' \"$SERVE_ENV\")\n"
                "if [ \"${CONSOLE_TEST_FAIL:-}\" = 1 ]; then echo \"start-server: error: this start was asked to fail\"; exit 3; fi\n"
+               "if [ -n \"${CONSOLE_TEST_FAIL_MODEL:-}\" ] && grep -q \"^XEN_MODEL=.*/$CONSOLE_TEST_FAIL_MODEL\\$\" \"$SERVE_ENV\"; then\n"
+               "  sleep 0.5; echo \"start-server: error: $CONSOLE_TEST_FAIL_MODEL was asked to fail\"; exit 3\n"
+               "fi\n"
                "lines=$(grep -c '^XEN_ADMIN_TOKEN=\\|^XEN_PRESET_NAME=' \"$SERVE_ENV\")\n"
                "echo \"start-server: the stub engine on $port, preset '${XEN_PRESET_NAME:-}', admin token ${XEN_ADMIN_TOKEN:+set}, "
                "$lines file lines for them\"\n"
                "exec \"$CONSOLE_TEST_STUB\" --stub-engine \"$port\"\n");
-    write_file(dir / "models/stubmodel/config.json", R"({"model_type":"console_test"})");
-    // A settings file is the model's by its XEN_MODEL line.
-    write_file(dir / "envs/stubmodel.env", "XEN_MODEL=" + (dir / "models/stubmodel").string() + "\nXEN_STUB=1\nXEN_HOST=127.0.0.1\nXEN_PORT=" + std::to_string(engine_port) + "\n");
+    add_model("stubmodel", true);
+  }
+  // A settings file is the model's by its XEN_MODEL line. Without the stub engine, the unknown checkpoint is refused.
+  void add_model(const std::string &id, bool stub) const {
+    write_file(dir / "models" / id / "config.json", R"({"model_type":"console_test"})");
+    write_file(dir / "envs" / (id + ".env"), "XEN_MODEL=" + (dir / "models" / id).string() + (stub ? "\nXEN_STUB=1" : "") +
+                                                 "\nXEN_HOST=127.0.0.1\nXEN_PORT=" + std::to_string(engine_port) + "\n");
   }
 };
 
@@ -1097,6 +1104,75 @@ void test_lifecycle(const std::string &self) {
   http.stop();
 }
 
+// A restart that names another model.
+void test_switch() {
+  if (!find_servers().empty()) return;
+  LifecycleRig rig;
+  rig.add_model("othermodel", true);
+  rig.add_model("refused", false);
+  Console c(options_in(rig.dir));
+  HttpServer http([&c](const http::Request &q, const Peer &p, Response &r) { c.handle(q, p, r); });
+  http.start("127.0.0.1", 0);
+  const int port = http.port();
+  c.start();
+  const auto pid = [&c] { return int_at(c.server.info(), "pid").value_or(0); };
+  const auto serves = [&c](const std::string &id) { return c.server.state() == ServerState::serving && c.server.model_id() == id; };
+  const auto alerted = [&c](std::string_view code) {
+    const std::vector<ConsoleAlert> all = c.alerts.active();
+    return std::ranges::any_of(all, [code](const ConsoleAlert &a) { return a.code == code; });
+  };
+  const auto switch_to = [port](const std::string &id) { return fetch(port, "POST", "/api/server/restart", {}, R"({"drain_timeout_s":5,"model_id":")" + id + "\"}"); };
+  const auto noted = [&c](std::string_view text) {
+    const auto entries = c.activity.entries(50);
+    return std::ranges::any_of(entries, [text](const auto &e) { return e.text.find(text) != std::string::npos; });
+  };
+
+  c.server.launch({.model_id = "stubmodel", .preset_name = {}, .overrides = {}});
+  expect(wait_for([&] { return serves("stubmodel"); }, std::chrono::seconds(20)), "switch: the first model serves");
+
+  const int64_t first = pid();
+  expect(switch_to("missing").status == status::kNotFound, "switch: an unknown model -> 404");
+  expect(switch_to("").status == status::kBadRequest, "switch: an empty model name -> 400");
+  const Reply refused = switch_to("refused");
+  expect(refused.status == status::kUnprocessable && refused.error_code() == "will_not_load", "switch: a model the engine does not serve -> 422");
+  expect(serves("stubmodel") && pid() == first && !c.server.busy_reason(), "switch: a refused one leaves the running server alone");
+
+  expect(switch_to("othermodel").status == status::kAccepted, "switch: another model -> 202");
+  expect(switch_to("stubmodel").status == status::kConflict, "switch: a second one meanwhile -> 409 busy");
+  expect(wait_for([&] { return serves("othermodel"); }, std::chrono::seconds(30)) && pid() != first, "switch: the other model serves, in a new process");
+  expect(noted("Switching from stubmodel to othermodel") && !alerted("switch_failed"), "switch: noted, without an alert");
+
+  const int64_t other = pid();
+  setenv("CONSOLE_TEST_FAIL_MODEL", "stubmodel", 1);
+  expect(switch_to("stubmodel").status == status::kAccepted, "switch: to a model whose start fails -> 202");
+  expect(wait_for([&] { return serves("othermodel") && pid() != other; }, std::chrono::seconds(30)), "switch: a failed one goes back to the model before it");
+  bool says_why = false;
+  for (const ConsoleAlert &a : c.alerts.active()) says_why |= a.code == "switch_failed" && a.text.find("asked to fail") != std::string::npos;
+  expect(says_why && !c.server.info().get_object("error") && !alerted("launch_failed"), "switch: the switch_failed alert carries the log line");
+
+  // Both fail: it tries the model before once and then stays stopped.
+  const int64_t third = pid();
+  setenv("CONSOLE_TEST_FAIL", "1", 1);
+  expect(switch_to("stubmodel").status == status::kAccepted, "switch: with every start failing -> 202");
+  expect(wait_for([&] { return c.server.state() == ServerState::stopped && alerted("launch_failed"); }, std::chrono::seconds(30)) && pid() != third,
+         "switch: when the model before fails too -> stopped with the error");
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+  expect(c.server.state() == ServerState::stopped && !c.server.busy_reason(), "switch: no further try");
+  unsetenv("CONSOLE_TEST_FAIL");
+  unsetenv("CONSOLE_TEST_FAIL_MODEL");
+
+  // Stopped: naming a model launches it; a stop during a switch stays a stop.
+  expect(switch_to("stubmodel").status == status::kAccepted && wait_for([&] { return serves("stubmodel"); }, std::chrono::seconds(20)),
+         "switch: from stopped it launches the named model");
+  expect(!alerted("switch_failed") && !alerted("launch_failed"), "switch: the next one clears the alerts");
+  expect(switch_to("othermodel").status == status::kAccepted && fetch(port, "POST", "/api/server/stop").status == status::kAccepted, "switch: stopped at once -> 202");
+  expect(wait_for([&] { return c.server.state() == ServerState::stopped; }, std::chrono::seconds(20)), "switch: a stop during it ends the server");
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+  expect(c.server.state() == ServerState::stopped && !alerted("switch_failed"), "switch: and nothing starts again");
+  c.stop();
+  http.stop();
+}
+
 void test_adopt() {
   if (!find_servers().empty()) return;
   // A server another launcher started: the console finds it from server.pid and follows it without launching.
@@ -1149,6 +1225,7 @@ int main(int argc, char **argv) {
   test_request_limits();
   test_relay();
   test_lifecycle(self_path);
+  test_switch();
   test_adopt();
 
   std::error_code ec;

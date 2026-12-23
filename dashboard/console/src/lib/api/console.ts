@@ -64,6 +64,9 @@ export const server = {
   get: () => request<ServerInfo>('GET', '/api/server'),
   launch: (model_id: string) => request<void>('POST', '/api/server/launch', { model_id }),
   restart: () => request<void>('POST', '/api/server/restart', { drain_timeout_s: 120 }),
+  /** A restart that serves another model next. It goes back to the running one when the new one does not start. */
+  switchTo: (model_id: string) =>
+    request<void>('POST', '/api/server/restart', { drain_timeout_s: 120, model_id }),
   stop: () => request<void>('POST', '/api/server/stop', {}),
   cancel: () => request<void>('POST', '/api/server/cancel', {}),
 };

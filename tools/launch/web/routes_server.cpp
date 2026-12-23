@@ -31,9 +31,13 @@ void add_server_routes(Router &router, Console &c) {
     accepted(call);
   });
 
+  // {"model_id": "..."} serves that model next; without it the same model starts again.
   router.add("POST", "/api/server/restart", [&c](Call &call) {
-    const int64_t drain = int_at(call.body(), "drain_timeout_s").value_or(kDefaultDrainS);
-    c.server.restart(static_cast<int>(std::clamp<int64_t>(drain, kMinDrainS, kMaxDrainS)));
+    const json::Value body = call.body();
+    const int64_t drain = int_at(body, "drain_timeout_s").value_or(kDefaultDrainS);
+    const std::optional<std::string> model = string_at(body, "model_id");
+    if (model && model->empty()) throw ApiError(status::kBadRequest, "invalid", "Name the model to switch to: {\"model_id\": \"...\"}.");
+    c.server.restart(static_cast<int>(std::clamp<int64_t>(drain, kMinDrainS, kMaxDrainS)), model);
     accepted(call);
   });
 

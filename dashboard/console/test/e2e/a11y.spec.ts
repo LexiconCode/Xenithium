@@ -78,6 +78,7 @@ const DIALOGS: [string, string, (p: Page) => Promise<unknown>][] = [
   ['settings search', '#/serve', (p) => p.getByRole('button', { name: /Search settings/ }).click()],
   ['stop', '#/serve', (p) => p.getByRole('button', { name: 'Stop', exact: true }).click()],
   ['restart', '#/serve', (p) => p.getByRole('button', { name: 'Restart', exact: true }).click()],
+  ['switch model', '#/serve', (p) => p.getByRole('button', { name: 'Switch model' }).click()],
   ['save as preset', '#/configure', (p) => p.getByRole('button', { name: 'Save as preset' }).click()],
   ['problems', '#/configure', (p) => p.locator('main').press('i')],
   [

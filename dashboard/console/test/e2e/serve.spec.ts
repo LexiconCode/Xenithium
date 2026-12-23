@@ -42,6 +42,21 @@ test('restart asks first, drains, loads and serves again', async ({ page }) => {
   await expect(page.locator('main')).toContainText('1,690 tok/s');
 });
 
+test('switch model serves the picked model next', async ({ page }) => {
+  await go(page, '#/serve');
+  await page.getByRole('button', { name: 'Switch model' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('9 running replies');
+  // Only what the engine can serve, without the model that runs.
+  await expect(dialog.getByRole('radio')).toHaveCount(1);
+  await expect(dialog.getByRole('radio', { name: /qwen38-27b-swift15/ })).toBeChecked();
+  await dialog.getByRole('button', { name: 'Switch', exact: true }).click();
+  const badge = page.getByRole('status', { name: /^Server:/ });
+  await expect(badge).toContainText('Restarting…');
+  await expect(badge).toContainText('Serving', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText(/qwen38-27b-swift15\S* on /);
+});
+
 test('stop asks first, and the stopped screen offers Launch', async ({ page }) => {
   await go(page, '#/serve');
   await page.getByRole('button', { name: 'Stop', exact: true }).click();
