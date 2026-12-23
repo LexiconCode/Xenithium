@@ -390,6 +390,7 @@ void ServerControl::handle_exit(pid_t pid, int code) {
     set_endpoint_locked();
     if (!asked) {
       restarting_ = back.has_value();  // set with the process gone, so that no other launch gets between
+      restart_launched_ = false;
       if (back) restart_cancelled_ = false;
       error_ = jobj({{"at_ms", jint(unix_now_ms())}, {"message", jstr(message)}, {"log_line", log_line.empty() ? jnull() : jstr(log_line)}});
     }
@@ -472,7 +473,7 @@ void ServerControl::poll_engine_state() {
     if (seen) {
       phase_ = *seen;
       if (*seen != ServerState::loading) progress_.reset();
-      if (*seen == ServerState::serving || *seen == ServerState::warming) restarting_ = false;
+      if (restart_launched_ && (*seen == ServerState::serving || *seen == ServerState::warming)) restarting_ = false;
     }
     if (phase_ == ServerState::serving && !run_.started_at_ms) run_.started_at_ms = started.value_or(unix_now_ms());
   }
@@ -491,7 +492,7 @@ void ServerControl::on_engine_event(std::string_view name, std::string_view data
                              .done_gb = number_at(*detail, "done_gb").value_or(0),
                              .total_gb = number_at(*detail, "total_gb").value_or(0)};
   if (phase_ != ServerState::loading) progress_.reset();
-  if (phase_ == ServerState::serving || phase_ == ServerState::warming) restarting_ = false;
+  if (restart_launched_ && (phase_ == ServerState::serving || phase_ == ServerState::warming)) restarting_ = false;
 }
 
 // ---- actions
@@ -579,6 +580,7 @@ void ServerControl::begin_launch(const LaunchRequest &r) {
                    .has_log = true,
                    .size_gb = static_cast<double>(p.model.bytes) / kBytesPerGb};
     phase_ = ServerState::loading;
+    restart_launched_ = true;
     progress_.reset();
     stopping_ = false;
     error_ = jnull();
@@ -736,6 +738,7 @@ void ServerControl::restart(int drain_timeout_s, const std::optional<std::string
     model = model_id ? *model_id : *id;
     if (run_.pid > 0 && id && *id != model) before = id;
     restarting_ = true;
+    restart_launched_ = false;
     restart_cancelled_ = false;
     go_back_to_.reset();
   }

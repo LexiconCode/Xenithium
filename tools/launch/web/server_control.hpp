@@ -191,6 +191,7 @@ class ServerControl {
   bool stopping_ = false;
   std::chrono::steady_clock::time_point stop_sent_{};
   bool restarting_ = false;
+  bool restart_launched_ = false;  // the process that runs is the one the restart launched: serving ends the restart
   bool restart_cancelled_ = false;  // stop or cancel during a restart: it does not launch again
   std::optional<std::string> go_back_to_{};  // while a switched-to model loads: the model that ran before it
   bool launching_ = false;  // between a launch's checks and its spawn

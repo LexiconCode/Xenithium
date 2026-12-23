@@ -199,9 +199,13 @@ void stub_chat(const http::Request &req, Response &res) {
   res.end();
 }
 
+constexpr int64_t kSlowDrainMs = 3000;
+
 struct StubEngine {
   std::atomic<bool> stopping{false};
   std::atomic<bool> short_streams{false};  // each event stream ends after its first event
+  std::atomic<bool> slow_drain{false};  // a reply runs for kSlowDrain after the drain; the state stays "serving"
+  std::atomic<int64_t> drained_at_ms{0};
   std::atomic<int> requests{0};
   std::atomic<int> streams{0};
   std::mutex mu;
@@ -213,12 +217,16 @@ struct StubEngine {
       std::lock_guard<std::mutex> g(mu);
       targets.push_back(req.method + " " + req.target);
     }
-    if (req.path == "/xenithium/v1/status")
-      res.send(status::kOk, "application/json", R"({"state":"serving","started_at_ms":1700000000000,"queue":{"running":0,"waiting":0}})");
+    if (req.path == "/xenithium/v1/status") {
+      const bool replying = slow_drain && drained_at_ms > 0 && unix_now_ms() - drained_at_ms < kSlowDrainMs;
+      res.send(status::kOk, "application/json", R"({"state":"serving","started_at_ms":1700000000000,"queue":{"running":)" + std::string(replying ? "1" : "0") + R"(,"waiting":0}})");
+    }
     else if (req.path == "/v1/models")
       res.send(status::kOk, "application/json", R"({"object":"list","data":[{"id":"stub","weights_id":"w-stub"}]})");
-    else if (req.path == "/xenithium/v1/drain")
+    else if (req.path == "/xenithium/v1/drain") {
+      drained_at_ms = unix_now_ms();
       res.send(status::kAccepted, "application/json", "{}");
+    }
     else if (req.path == "/xenithium/v1/events") {
       ++streams;
       stub_events(res, stopping, short_streams);
@@ -246,6 +254,7 @@ int run_stub_engine(int port) {
   sigaction(SIGTERM, &sa, nullptr);
   sigaction(SIGINT, &sa, nullptr);
   StubEngine stub;
+  stub.slow_drain = std::getenv("CONSOLE_TEST_SLOW_DRAIN") != nullptr;
   HttpServer http([&stub](const http::Request &q, const Peer &p, Response &r) { stub.handle(q, p, r); });
   http.start("127.0.0.1", port);
   std::printf("server: stub engine on 127.0.0.1:%d\n", http.port());
@@ -1127,8 +1136,11 @@ void test_switch() {
     return std::ranges::any_of(entries, [text](const auto &e) { return e.text.find(text) != std::string::npos; });
   };
 
+  setenv("CONSOLE_TEST_SLOW_DRAIN", "1", 1);
   c.server.launch({.model_id = "stubmodel", .preset_name = {}, .overrides = {}});
   expect(wait_for([&] { return serves("stubmodel"); }, std::chrono::seconds(20)), "switch: the first model serves");
+  unsetenv("CONSOLE_TEST_SLOW_DRAIN");
+  const std::shared_ptr<Subscriber> events = c.events.subscribe();
 
   const int64_t first = pid();
   expect(switch_to("missing").status == status::kNotFound, "switch: an unknown model -> 404");
@@ -1140,6 +1152,14 @@ void test_switch() {
   expect(switch_to("othermodel").status == status::kAccepted, "switch: another model -> 202");
   expect(switch_to("stubmodel").status == status::kConflict, "switch: a second one meanwhile -> 409 busy");
   expect(wait_for([&] { return serves("othermodel"); }, std::chrono::seconds(30)) && pid() != first, "switch: the other model serves, in a new process");
+  // Status polls answered by the old server while its last reply runs do not end the restart.
+  std::string frames;
+  for (int i = 0; i < 10; ++i)
+    for (const std::string &f : events->take(std::chrono::milliseconds(20))) frames += f;
+  c.events.unsubscribe(events);
+  expect(frames.find("\"state\":\"restarting\"") != std::string::npos && frames.find("\"state\":\"stopped\"") == std::string::npos &&
+             frames.find("\"state\":\"stopping\"") == std::string::npos,
+         "switch: restarting from the old server's end to the new one's start, never stopped");
   expect(noted("Switching from stubmodel to othermodel") && !alerted("switch_failed"), "switch: noted, without an alert");
 
   const int64_t other = pid();
